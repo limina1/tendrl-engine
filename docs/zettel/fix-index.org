@@ -93,7 +93,13 @@ stay as provenance. Source evaluation:
 - [X] [[file:fix-android-exit-crash.org][Android exit crash]] (critical)
   — closing the Activity aborts inside libonnxruntime's static
   destructors; the crash dump freezes the dying process and swallows
-  any relaunch ("app locks on restart") (fixed 2026-09-11)
+  any relaunch ("app locks on restart") (fixed 2026-09-11 — the
+  close-path half only; the boot lock itself was the lost wake below)
+- [X] [[file:fix-android-lost-wake.org][Android lost wake]] (critical)
+  — tao's Android loop drained proxy messages only on =POLL_WAKE=; the
+  splash→engine =navigate()= sent during lifecycle-pipe traffic was
+  never delivered ("stuck on loading", the rapid-tap folklore) — tao
+  PR #1304 backported under =mobile/vendor/= (fixed 2026-09-13)
 
 * Related
 

@@ -73,6 +73,15 @@ at all; the host would have to create a new window itself. Worth it
 for reopen latency, but it is a lifecycle feature, not this bug —
 see [[file:fix-android-lifecycle.org][lifecycle gaps]].
 
+* Follow-up (2026-09-13)
+
+The report survived this fix: the boot still locks on the loading
+screen and the rapid-tap trick still works. This note fixed a real
+failure on the close/relaunch path (it is verified and stays), but the
+"rapid tapping" reading above was wrong — it is not re-launching. The
+boot lock is tao's Android loop losing the =navigate()= wake:
+[[file:fix-android-lost-wake.org][fix-android-lost-wake]].
+
 * Verification (2026-09-11, on-device, same tablet)
 
 Before (v0.12.0 release APK): 5/5 closes abort with the FORTIFY

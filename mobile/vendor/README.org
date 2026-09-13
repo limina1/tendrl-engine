@@ -1,0 +1,24 @@
+#+TITLE: mobile/vendor — patched upstream crates for the Android host
+
+Local =[patch.crates-io]= sources for =mobile/src-tauri/Cargo.toml=. Each
+directory is a pristine crates.io tarball plus a minimal, commented patch;
+=git log -- mobile/vendor/<crate>= shows exactly what was changed.
+
+* tao 0.35.3 + PR #1304 backport
+
+Upstream fix: https://github.com/tauri-apps/tao/pull/1304 (released in
+tao 0.37.0, 2026-08-21). Tauri 2.x (=tauri-runtime-wry= 2.11) pins tao
+=^0.35= and cannot take 0.37, so the four-line fix is backported onto
+the exact 0.35.3 sources the lockfile already used.
+
+The bug: tao's Android loop drained the =EventLoopProxy= channel only
+when =ALooper_pollAll= returned =POLL_WAKE=. The looper consumes the wake
+eventfd and then returns the ident/callback of any *other* fd that became
+ready in the same pass, so a proxy message sent while an =ndk_glue=
+lifecycle event (Resume/Focused/…) or a wry =MAIN_PIPE= callback was
+pending stayed queued with nothing left to wake the loop. In tendrl that
+message is the boot task's =navigate()= to the engine origin — the
+"stuck on loading" report. Details: =docs/zettel/fix-android-lost-wake.org=.
+
+Drop this directory (and the =[patch.crates-io]= entry) when the host
+moves to a Tauri that depends on tao >= 0.37.
