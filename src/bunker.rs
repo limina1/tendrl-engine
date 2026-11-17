@@ -263,7 +263,11 @@ impl BunkerSigner {
         let grace = RELAY_GRACE.min(wait);
         let unreachable = unreachable_after(self.inner.connected.clone(), grace);
         tokio::pin!(unreachable);
+        // Biased: when grace == wait both deadlines land on the same tick,
+        // and an unbiased select! would pick at random — the full wait
+        // running out is the answer then.
         let reply = tokio::select! {
+            biased;
             r = tokio::time::timeout(wait, rx) => match r {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => return Err(SigningError::SignerNotConnected),
