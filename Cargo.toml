@@ -47,7 +47,7 @@ embed-assets = ["rust-embed/debug-embed"]
 
 [dependencies]
 # Nostr database
-nostrdb = { git = "https://github.com/damus-io/nostrdb-rs", rev = "652db3c6ed223a83348969dfcc452f82fc96279c" }
+nostrdb = { git = "https://github.com/damus-io/nostrdb-rs", rev = "7838db819e63222a6c2bd087a59c644ad0a33aa1" }
 
 # HTTP server
 axum = { version = "0.7", features = ["multipart"] }
