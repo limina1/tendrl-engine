@@ -87,7 +87,7 @@
 
 	function listLength(tab: Tab): number {
 		if (tab === 'search') return app.searchResults.length;
-		if (tab === 'import') return app.importPages.length;
+		if (tab === 'import') return app.docHits.length + app.documentFiles.length;
 		return filteredHeld.length;
 	}
 
@@ -133,7 +133,7 @@
 		// On entering Import, lazy-load the document list if neither
 		// page parse nor file list has been touched yet — same behaviour
 		// the tab button has.
-		if (next === 'import' && app.importPages.length === 0 && app.documentFiles.length === 0) {
+		if (next === 'import' && app.documentFiles.length === 0) {
 			app.handleListDocuments();
 		}
 		queueMicrotask(scrollCursorIntoView);
@@ -244,8 +244,10 @@
 				const r = app.searchResults[cur];
 				if (r) onSelect(r);
 			} else if (activeTab === 'import') {
-				const p = app.importPages[cur];
-				if (p) app.handleImportPageToContext(p);
+				// Hits first, then the folder — both open as a publication.
+				const name =
+					app.docHits[cur]?.filename ?? app.documentFiles[cur - app.docHits.length]?.name;
+				if (name) app.handleOpenDocument(name);
 			} else {
 				const item = filteredHeld[cur];
 				if (item) openHeldItem(item);
@@ -263,7 +265,7 @@
 				const item = filteredHeld[cur];
 				if (item) openHeldItem(item);
 			}
-			// Import pages aren't events — no menu to open.
+			// Documents aren't events — no menu to open.
 			return true;
 		}
 		return false;
@@ -327,17 +329,12 @@
 	onignore={app.handleIgnoreEvent}
 	onignorepubkey={app.handleIgnorePubkey}
 	documentFiles={app.documentFiles}
-	importPages={app.importPages}
-	importFilename={app.importFilename}
+	docHits={app.docHits}
 	importLoading={app.importLoading}
 	onlistdocuments={app.handleListDocuments}
-	onimportfile={app.handleImportFile}
-	onparsedocument={app.handleParseDocument}
-	onimportpagetocontext={app.handleImportPageToContext}
-	onimportpagetocompose={app.handleImportPageToCompose}
-	onimportpagestocontext={app.handleImportPagesToContext}
-	onimportpagestocompose={app.handleImportPagesToCompose}
 	onimportpublication={app.handleImportPublication}
+	onopendocument={app.handleOpenDocument}
+	ondeletedocument={app.handleDeleteDocument}
 	importPublicationResult={app.importPublicationResult}
 	items={app.items}
 	localPubkeys={app.localPubkeys}

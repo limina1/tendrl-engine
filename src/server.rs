@@ -778,6 +778,10 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         // Documents
         .route("/api/v1/documents", get(api::list_documents_handler))
         .route("/api/v1/documents/parse", post(api::parse_document_handler))
+        .route(
+            "/api/v1/documents/:name",
+            axum::routing::delete(api::delete_document_handler),
+        )
         .route("/api/v1/import", post(api::import_document_handler))
         // EPUB → AsciiDoc publication for the composer (a distinct path from
         // `/api/v1/import`; axum matches routes exactly, no prefix overlap)

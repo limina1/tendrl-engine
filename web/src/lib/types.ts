@@ -621,19 +621,6 @@ export interface DocumentFile {
 	modified: number;
 }
 
-export interface ImportPage {
-	page_num: number;
-	title: string | null;
-	content: string;
-}
-
-export interface ImportResult {
-	filename: string;
-	format: string;
-	page_count: number;
-	pages: ImportPage[];
-}
-
 export interface EmbeddingStatusResponse {
 	enabled: boolean;
 	indexed_count: number;

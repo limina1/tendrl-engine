@@ -74,6 +74,71 @@ pub fn parse_document(filename: &str, bytes: &[u8]) -> Result<ParsedDocument> {
     }
 }
 
+// ── Document → composer publication ──────────────────────────────
+
+/// The composer style a document's text is kept in: its own markup for the
+/// markup families, plain text for everything extracted (PDF, DOCX, HTML…).
+/// The text is never converted, only declared.
+fn publication_format(format: &str) -> &'static str {
+    match format {
+        "md" => "text/markdown",
+        "org" => "text/org",
+        "adoc" | "asciidoc" => "text/asciidoc",
+        _ => "text/plain",
+    }
+}
+
+/// A parsed document as a publication for the composer — the same shape the
+/// EPUB import hands over: one level-2 section per extracted page / heading,
+/// titled by its heading or `Page N`, the file name (sans extension) as the
+/// publication title. Nothing is stored or signed.
+pub fn to_publication(doc: &ParsedDocument) -> crate::epub_import::ImportedPublication {
+    use crate::epub_import::{ImportReport, ImportedPublication, ImportedSection};
+
+    let title = doc
+        .filename
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(&doc.filename)
+        .trim()
+        .to_string();
+    let sections: Vec<ImportedSection> = doc
+        .pages
+        .iter()
+        .filter(|p| !p.content.trim().is_empty() || p.title.is_some())
+        .map(|p| ImportedSection {
+            title: p
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("Page {}", p.page_num)),
+            level: 2,
+            content: p.content.trim().to_string(),
+        })
+        .collect();
+
+    let mut report = ImportReport::default();
+    if doc.format == "pdf" {
+        report.warnings.push(
+            "PDF text is split one section per page — the file carries no headings to split at."
+                .into(),
+        );
+    }
+    if sections.is_empty() {
+        report
+            .warnings
+            .push("No text could be extracted from this file.".into());
+    }
+
+    ImportedPublication {
+        title,
+        tags: Vec::new(),
+        format: publication_format(&doc.format).to_string(),
+        sections,
+        report,
+    }
+}
+
 // ── PDF ───────────────────────────────────────────────────────────
 
 fn parse_pdf(filename: &str, bytes: &[u8]) -> Result<ParsedDocument> {
@@ -419,5 +484,37 @@ mod tests {
         assert_eq!(doc.format, "html");
         assert_eq!(doc.page_count, 1);
         assert!(doc.pages[0].content.contains("Hello world"));
+    }
+
+    #[test]
+    fn to_publication_keeps_headings_and_declares_the_style() {
+        let doc = parse_document("Notes On Things.md", b"# One\nalpha\n\n## Two\nbeta\n").unwrap();
+        let p = to_publication(&doc);
+        assert_eq!(p.title, "Notes On Things");
+        assert_eq!(p.format, "text/markdown");
+        let titles: Vec<_> = p.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["One", "Two"]);
+        assert!(p.sections.iter().all(|s| s.level == 2));
+        assert_eq!(p.sections[0].content, "alpha");
+        assert!(p.report.warnings.is_empty());
+    }
+
+    #[test]
+    fn to_publication_titles_untitled_pages_and_plain_formats() {
+        let doc = ParsedDocument::new(
+            "scan.pdf",
+            "pdf",
+            vec![
+                ParsedPage { page_num: 1, title: None, content: "first".into() },
+                ParsedPage { page_num: 3, title: None, content: "  third ".into() },
+            ],
+        );
+        let p = to_publication(&doc);
+        assert_eq!(p.title, "scan");
+        assert_eq!(p.format, "text/plain");
+        assert_eq!(p.sections[0].title, "Page 1");
+        assert_eq!(p.sections[1].title, "Page 3");
+        assert_eq!(p.sections[1].content, "third");
+        assert_eq!(p.report.warnings.len(), 1);
     }
 }
