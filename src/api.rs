@@ -2788,13 +2788,10 @@ pub async fn import_document_handler(
     Ok(Json(resp))
 }
 
-/// Validate an `/import/publication` upload: the file name's basename (no
-/// directory parts — the upload is saved under it) and the split depth.
-/// Only `.epub` is accepted (case-insensitive); anything else is a 400.
-fn validate_publication_upload(
-    filename: &str,
-    split: Option<&str>,
-) -> Result<(String, crate::epub_import::SplitDepth), EngineError> {
+/// The basename of an uploaded / named document (no directory parts — the
+/// upload is saved under it, and a stored file is read from it), refused
+/// when empty or a dot entry.
+fn document_basename(filename: &str) -> Result<String, EngineError> {
     let base = filename
         .rsplit(['/', '\\'])
         .next()
@@ -2804,13 +2801,29 @@ fn validate_publication_upload(
     if base.is_empty() || base == "." || base == ".." {
         return Err(EngineError::InvalidFilter("No file name given".into()));
     }
-    let is_epub = std::path::Path::new(&base)
+    Ok(base)
+}
+
+fn document_ext(name: &str) -> String {
+    std::path::Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("epub"));
-    if !is_epub {
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Validate an `/import/publication` file: its basename and the split depth
+/// (EPUB only). Any extension `document::SUPPORTED_EXTENSIONS` lists is
+/// accepted (case-insensitive); anything else is a 400.
+fn validate_publication_upload(
+    filename: &str,
+    split: Option<&str>,
+) -> Result<(String, crate::epub_import::SplitDepth), EngineError> {
+    let base = document_basename(filename)?;
+    if !crate::document::SUPPORTED_EXTENSIONS.contains(&document_ext(&base).as_str()) {
         return Err(EngineError::InvalidFilter(format!(
-            "Only .epub files can be opened as a publication (got {base})"
+            "Can't open {base} as a publication (supported: {})",
+            crate::document::SUPPORTED_EXTENSIONS.join(", ")
         )));
     }
     let split = split
@@ -2819,16 +2832,20 @@ fn validate_publication_upload(
     Ok((base, split))
 }
 
-/// POST /api/v1/import/publication — an EPUB converted into an AsciiDoc
-/// 30040/30041 publication for the composer (multipart `file` + `split` =
-/// `auto` | `parts` | `chapters`). The upload is kept in the documents
-/// folder like `/api/v1/import`; no event is stored, nothing is signed.
+/// POST /api/v1/import/publication — a document converted into a 30040/30041
+/// publication for the composer. Multipart: `file` (an upload, saved to the
+/// documents folder) or `filename` (one already in the folder), plus `split`
+/// = `auto` | `parts` | `chapters` for an EPUB. An EPUB becomes AsciiDoc split
+/// at its table of contents; every other format keeps its text, one section
+/// per extracted page / heading (`document::to_publication`). No event is
+/// stored, nothing is signed.
 pub async fn import_publication_handler(
     State(engine): State<AppState>,
     mut multipart: axum::extract::Multipart,
 ) -> Result<Json<crate::epub_import::ImportedPublication>, EngineError> {
     let mut filename = String::new();
     let mut file_bytes = Vec::new();
+    let mut stored: Option<String> = None;
     let mut split: Option<String> = None;
 
     while let Some(field) = multipart
@@ -2836,6 +2853,9 @@ pub async fn import_publication_handler(
         .await
         .map_err(|e| EngineError::Database(format!("Multipart error: {e}")))?
     {
+        let read_text = |r: std::result::Result<String, axum::extract::multipart::MultipartError>| {
+            r.map_err(|e| EngineError::Database(format!("Read error: {e}")))
+        };
         match field.name() {
             Some("file") => {
                 filename = field.file_name().unwrap_or("upload").to_string();
@@ -2845,44 +2865,73 @@ pub async fn import_publication_handler(
                     .map_err(|e| EngineError::Database(format!("Read error: {e}")))?
                     .to_vec();
             }
-            Some("split") => {
-                split = Some(
-                    field
-                        .text()
-                        .await
-                        .map_err(|e| EngineError::Database(format!("Read error: {e}")))?,
-                );
-            }
+            Some("filename") => stored = Some(read_text(field.text().await)?),
+            Some("split") => split = Some(read_text(field.text().await)?),
             _ => {}
         }
     }
 
-    if file_bytes.is_empty() {
+    let docs_dir = engine.documents_path().to_path_buf();
+    let uploaded = !file_bytes.is_empty();
+    let (filename, split) = if uploaded {
+        let (name, split) = validate_publication_upload(&filename, split.as_deref())?;
+        std::fs::create_dir_all(&docs_dir)
+            .map_err(|e| EngineError::Database(format!("Failed to create docs dir: {e}")))?;
+        std::fs::write(docs_dir.join(&name), &file_bytes)
+            .map_err(|e| EngineError::Database(format!("Failed to save file: {e}")))?;
+        (name, split)
+    } else if let Some(stored) = stored {
+        let (name, split) = validate_publication_upload(&stored, split.as_deref())?;
+        file_bytes = std::fs::read(docs_dir.join(&name))
+            .map_err(|_| EngineError::NotFound(format!("No document named {name}")))?;
+        (name, split)
+    } else {
         return Err(EngineError::InvalidFilter("No file uploaded".into()));
-    }
-    let (filename, split) = validate_publication_upload(&filename, split.as_deref())?;
+    };
 
-    let docs_dir = engine.documents_path();
-    let dest = docs_dir.join(&filename);
-    std::fs::create_dir_all(docs_dir)
-        .map_err(|e| EngineError::Database(format!("Failed to create docs dir: {e}")))?;
-    std::fs::write(dest, &file_bytes)
-        .map_err(|e| EngineError::Database(format!("Failed to save file: {e}")))?;
-
+    let is_epub = document_ext(&filename) == "epub";
     let opts = crate::epub_import::ImportOptions { split };
+    let name = filename.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::epub_import::import_epub(&file_bytes, &opts)
+        if is_epub {
+            crate::epub_import::import_epub(&file_bytes, &opts)
+        } else {
+            crate::document::parse_document(&name, &file_bytes)
+                .map(|doc| crate::document::to_publication(&doc))
+        }
     })
     .await
     .map_err(|e| {
         if e.is_panic() {
-            EngineError::Other(format!("EPUB import failed (converter panicked): {filename}"))
+            EngineError::Other(format!("Import failed (converter panicked): {filename}"))
         } else {
-            EngineError::Other(format!("EPUB import was cancelled: {e}"))
+            EngineError::Other(format!("Import was cancelled: {e}"))
         }
     })??;
 
+    // A new file joins the semantic index of documents.
+    if uploaded && engine.embedding_index().is_some() {
+        let eng = engine.clone();
+        tokio::spawn(async move {
+            if let Err(e) = eng.sync_doc_embeddings().await {
+                debug!("Background doc embedding sync after import: {}", e);
+            }
+        });
+    }
+
     Ok(Json(result))
+}
+
+/// DELETE /api/v1/documents/:name — remove a file from the documents folder
+/// and drop its pages from the semantic index. Anything already opened in the
+/// composer (or signed from it) is untouched.
+pub async fn delete_document_handler(
+    State(engine): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, EngineError> {
+    let name = document_basename(&name)?;
+    let removed_vectors = engine.delete_document(&name).await?;
+    Ok(Json(json!({ "deleted": name, "removed_vectors": removed_vectors })))
 }
 
 #[cfg(test)]
@@ -2904,8 +2953,15 @@ mod import_publication_tests {
     }
 
     #[test]
+    fn accepts_every_parseable_format() {
+        for name in ["paper.PDF", "notes.md", "a.docx", "b.org", "c.adoc", "d.txt"] {
+            assert!(validate_publication_upload(name, None).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
     fn refuses_other_extensions() {
-        for name in ["book.pdf", "book", "book.epub.zip", "epub", ""] {
+        for name in ["book", "book.epub.zip", "epub", "", "x.exe"] {
             assert!(
                 validate_publication_upload(name, None).is_err(),
                 "{name} should be refused"

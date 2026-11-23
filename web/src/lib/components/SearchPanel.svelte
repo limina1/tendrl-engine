@@ -4,7 +4,7 @@
 		ProfileResult,
 		ContextItem,
 		DocumentFile,
-		ImportPage,
+		DocPageResult,
 		TagValueCount
 	} from '$lib/types';
 	import type { ImportReport, ImportSplit } from '$lib/api';
@@ -42,17 +42,12 @@
 		onignorepubkey,
 		// Import props
 		documentFiles = [],
-		importPages = [],
-		importFilename = '',
+		docHits = [],
 		importLoading = false,
 		onlistdocuments,
-		onimportfile,
-		onparsedocument,
-		onimportpagetocontext,
-		onimportpagetocompose,
-		onimportpagestocontext,
-		onimportpagestocompose,
 		onimportpublication,
+		onopendocument,
+		ondeletedocument,
 		importPublicationResult = null,
 		items = [],
 		localPubkeys = new Set<string>(),
@@ -100,20 +95,18 @@
 		onignore?: (result: SearchResult) => void;
 		onignorepubkey?: (result: SearchResult) => void;
 		documentFiles?: DocumentFile[];
-		importPages?: ImportPage[];
-		importFilename?: string;
+		/** Document pages a semantic (`~:`) search matched. */
+		docHits?: DocPageResult[];
 		importLoading?: boolean;
 		onlistdocuments?: () => void;
-		onimportfile?: (file: File) => void;
-		onparsedocument?: (filename: string) => void;
-		onimportpagetocontext?: (page: ImportPage) => void;
-		onimportpagetocompose?: (page: ImportPage) => void;
-		onimportpagestocontext?: (pages: ImportPage[]) => void;
-		onimportpagestocompose?: (pages: ImportPage[]) => void;
-		/** Convert an .epub into an AsciiDoc publication and open it in the
-		 *  composer (engine-side; nothing stored or signed). */
+		/** Upload a document, convert it engine-side into a publication and
+		 *  open it in the composer (nothing signed). `split` applies to EPUB. */
 		onimportpublication?: (file: File, split: ImportSplit) => Promise<boolean> | void;
-		/** The last EPUB opened as a publication + its import report. */
+		/** Open a document already in the folder as a publication. */
+		onopendocument?: (filename: string) => void;
+		/** Delete a document from the folder (and its vectors). */
+		ondeletedocument?: (filename: string) => void;
+		/** The last document opened as a publication + its import report. */
 		importPublicationResult?: { filename: string; title: string; report: ImportReport } | null;
 		items?: ContextItem[];
 		localPubkeys?: Set<string>;
@@ -261,54 +254,29 @@
 
 	const hasChecked = $derived(checkedIds.size > 0);
 
-	// Import state
-	let importChecked: Set<number> = $state(new Set());
-	let pageRange = $state('');
 	let fileInput: HTMLInputElement | undefined = $state();
 
-	function parseRange(range: string, max: number): number[] {
-		const nums = new Set<number>();
-		for (const part of range.split(',')) {
-			const trimmed = part.trim();
-			if (trimmed.includes('-')) {
-				const [a, b] = trimmed.split('-').map(Number);
-				if (!isNaN(a) && !isNaN(b)) {
-					for (let i = Math.max(1, a); i <= Math.min(max, b); i++) nums.add(i);
-				}
-			} else {
-				const n = Number(trimmed);
-				if (!isNaN(n) && n >= 1 && n <= max) nums.add(n);
-			}
+	// Two-step armed delete per document row (no browser confirm).
+	let armedDelete = $state<string | null>(null);
+	let armedTimer: ReturnType<typeof setTimeout> | null = null;
+	function deleteDocument(name: string) {
+		if (armedTimer) clearTimeout(armedTimer);
+		if (armedDelete !== name) {
+			armedDelete = name;
+			armedTimer = setTimeout(() => (armedDelete = null), 4000);
+			return;
 		}
-		return [...nums];
+		armedDelete = null;
+		ondeletedocument?.(name);
 	}
 
-	function applyRange() {
-		const selected = parseRange(pageRange, importPages.length);
-		importChecked = new Set(selected);
-	}
-
-	function importSelectAll() {
-		importChecked = new Set(importPages.map(p => p.page_num));
-	}
-
-	function importInvert() {
-		const next = new Set<number>();
-		for (const p of importPages) {
-			if (!importChecked.has(p.page_num)) next.add(p.page_num);
-		}
-		importChecked = next;
-	}
-
-	// ── EPUB: open as publication ────────────────────────────────────
-	// An .epub chosen in the upload control is held here (view state) until
-	// the user picks: open it as a publication (split choice) or import its
-	// pages like any other document. Kept after a page import so the page
-	// view can still offer "Open as publication" for the same file.
+	// ── Upload → publication ─────────────────────────────────────────
+	// Every upload opens as a publication in the composer. An .epub is held
+	// here (view state) first so the user can pick where its table of
+	// contents splits; anything else opens straight away.
 	let epubFile = $state<File | null>(null);
 	let epubSplit = $state<ImportSplit>('auto');
 	const isEpub = (name: string) => name.toLowerCase().endsWith('.epub');
-	const epubInPageView = $derived(!!epubFile && epubFile.name === importFilename);
 	const reportIssues = $derived(
 		importPublicationResult
 			? importPublicationResult.report.dropped_items.length +
@@ -318,24 +286,21 @@
 	);
 
 	function pickUpload(f: File) {
-		if (isEpub(f.name) && onimportpublication) {
+		if (isEpub(f.name)) {
 			epubFile = f;
 		} else {
 			epubFile = null;
-			onimportfile?.(f);
+			void onimportpublication?.(f, 'auto');
 		}
 	}
 
-	const hasImportChecked = $derived(importChecked.size > 0);
-	const checkedImportPages = $derived(importPages.filter(p => importChecked.has(p.page_num)));
-	const hasDocResults = $derived(importPages.length > 0 && importFilename !== '');
+	const hasDocResults = $derived(docHits.length > 0);
 	const semanticTotal = $derived(
-		(results.filter(r => r.semantic_score != null).length) +
-		(importPages.length > 0 && importFilename ? importPages.length : 0)
+		results.filter((r) => r.semantic_score != null).length + docHits.length
 	);
 </script>
 
-{#snippet epubActions(file: File, offerPages: boolean)}
+{#snippet epubActions(file: File)}
 	<div class="epub-choice">
 		<div class="epub-choice__head">
 			<span class="import-file-badge">epub</span>
@@ -355,15 +320,11 @@
 				disabled={importLoading}
 				onclick={async () => {
 					const ok = await onimportpublication?.(file, epubSplit);
-					// Opened: the choice is done (the page view keeps its own).
-					if (ok && offerPages) epubFile = null;
+					if (ok) epubFile = null;
 				}}
 				title="Convert to an AsciiDoc publication and open it in the composer (nothing is signed)"
 			>Open as publication</button>
-			{#if offerPages}
-				<button class="import-upload-btn" disabled={importLoading} onclick={() => onimportfile?.(file)}>Import pages</button>
-				<button class="sel-btn" onclick={() => (epubFile = null)}>Cancel</button>
-			{/if}
+			<button class="sel-btn" onclick={() => (epubFile = null)}>Cancel</button>
 		</div>
 	</div>
 {/snippet}
@@ -371,7 +332,7 @@
 {#snippet importReportDetails(r: { filename: string; title: string; report: ImportReport })}
 	<details class="import-report">
 		<summary>
-			Last book: <strong>{r.title || r.filename}</strong>
+			Last import: <strong>{r.title || r.filename}</strong>
 			<span class="import-report__counts">
 				{r.report.notes_inlined} notes inline · {r.report.notes_kept} kept{#if r.report.images_skipped} · {r.report.images_skipped} images skipped{/if}{#if reportIssues} · {reportIssues} to check{/if}
 			</span>
@@ -405,7 +366,7 @@
 		<div class="semantic-summary">
 			{semanticTotal} semantic {semanticTotal === 1 ? 'match' : 'matches'}
 			{#if results.some(r => r.semantic_score != null) && hasDocResults}
-				({results.filter(r => r.semantic_score != null).length} events, {importPages.length} doc pages)
+				({results.filter(r => r.semantic_score != null).length} events, {docHits.length} doc pages)
 			{/if}
 		</div>
 	{/if}
@@ -422,10 +383,10 @@
 				<span class="tab-badge">{heldTotal}</span>
 			{/if}
 		</button>
-		<button class="tab" class:active={activeTab === 'import'} onclick={() => { activeTab = 'import'; if (importPages.length === 0 && documentFiles.length === 0) onlistdocuments?.(); }}>
+		<button class="tab" class:active={activeTab === 'import'} onclick={() => { activeTab = 'import'; if (documentFiles.length === 0) onlistdocuments?.(); }}>
 			KB
 			{#if hasDocResults}
-				<span class="tab-badge">{importPages.length}</span>
+				<span class="tab-badge">{docHits.length}</span>
 			{/if}
 		</button>
 	</div>
@@ -689,99 +650,80 @@
 			{/if}
 		</div>
 	{:else if activeTab === 'import'}
-		<!-- KB / Import tab -->
-		{#if importPages.length > 0}
-			<!-- Page view -->
-			<div class="import-header">
-				<button class="import-back" onclick={() => onlistdocuments?.()}>← Back</button>
-				<span class="import-file-name">{importFilename}</span>
-				<span class="import-page-count">{importPages.length} pages</span>
-			</div>
-			{#if epubInPageView && epubFile}
-				{@render epubActions(epubFile, false)}
+		<!-- KB tab: the documents folder. Every document opens as a
+		     publication in the composer; semantic-search hits inside
+		     documents list first and open their document the same way. -->
+		<div class="search-results">
+			{#if importPublicationResult}
+				{@render importReportDetails(importPublicationResult)}
 			{/if}
-			<div class="search-bar">
-				<input
-					type="text"
-					class="range-input"
-					bind:value={pageRange}
-					placeholder="1,3-7,10"
-					onkeydown={(e) => { if (e.key === 'Enter') applyRange(); }}
-					title="Page range"
-				/>
-				<div class="search-actions">
-					<button class="sel-btn" onclick={importSelectAll}>All</button>
-					<button class="sel-btn" onclick={importInvert}>Inv</button>
-					<button class="icon-btn" onclick={() => onimportpagestocontext?.(checkedImportPages)} disabled={!hasImportChecked} title="Send to chat">◂</button>
-					<button class="icon-btn" onclick={() => onimportpagestocompose?.(checkedImportPages)} disabled={!hasImportChecked} title="Send to compose">□</button>
-				</div>
-			</div>
-			<div class="search-results">
-				{#each importPages as page, i (page.page_num)}
+			{#if importLoading}
+				<p class="empty">Converting…</p>
+			{:else if epubFile}
+				{@render epubActions(epubFile)}
+			{/if}
+			{#if docHits.length > 0}
+				<div class="kb-label">Matches in your documents</div>
+				{#each docHits as hit, i (hit.filename + ':' + hit.page_num)}
+					<!-- svelte-ignore a11y_no_static_element_interactions -->
 					<div
 						class="import-page"
-						class:checked={importChecked.has(page.page_num)}
 						class:import-page--cursor={i === importCursor}
 						data-cursor={i}
+						role="button"
+						tabindex="0"
+						title="Open {hit.filename} as a publication"
+						onclick={() => onopendocument?.(hit.filename)}
+						onkeydown={(e) => { if (e.key === 'Enter') onopendocument?.(hit.filename); }}
 					>
-						<label class="import-check">
-							<input type="checkbox" checked={importChecked.has(page.page_num)} onchange={() => {
-								const next = new Set(importChecked);
-								if (next.has(page.page_num)) next.delete(page.page_num); else next.add(page.page_num);
-								importChecked = next;
-							}} />
-						</label>
 						<div class="import-page-content">
 							<div class="import-page-header">
-								<span class="import-page-num">p.{page.page_num}</span>
-								{#if page.title}
-									<span class="import-page-title">{page.title}</span>
-								{/if}
+								<span class="import-page-num">{hit.filename} · p.{hit.page_num}</span>
+								{#if hit.title}<span class="import-page-title">{hit.title}</span>{/if}
 							</div>
-							<p class="import-page-preview">{page.content.slice(0, 150)}{page.content.length > 150 ? '...' : ''}</p>
-						</div>
-						<div class="import-page-actions">
-							<button class="icon-btn" onclick={() => onimportpagetocontext?.(page)} title="Send to chat">◂</button>
-							<button class="icon-btn" onclick={() => onimportpagetocompose?.(page)} title="Send to compose">□</button>
+							<p class="import-page-preview">{hit.content.slice(0, 150)}{hit.content.length > 150 ? '…' : ''}</p>
 						</div>
 					</div>
 				{/each}
-			</div>
-		{:else}
-			<!-- File list view -->
-			<div class="search-results">
-				{#if importPublicationResult}
-					{@render importReportDetails(importPublicationResult)}
-				{/if}
-				{#if importLoading}
-					<p class="empty">{epubFile ? 'Converting book...' : 'Parsing document...'}</p>
-				{:else}
-					{#if epubFile}
-						{@render epubActions(epubFile, true)}
-					{/if}
-					{#each documentFiles as file}
-						<!-- svelte-ignore a11y_no_static_element_interactions -->
-						<div class="import-file" onclick={() => onparsedocument?.(file.name)} onkeydown={(e) => { if (e.key === 'Enter') onparsedocument?.(file.name); }} role="button" tabindex="0">
-							<span class="import-file-badge">{file.format}</span>
-							<span class="import-file-name">{file.name}</span>
-							<span class="import-file-size">{(file.size / 1024).toFixed(0)}KB</span>
-						</div>
-					{/each}
-					{#if documentFiles.length === 0}
-						<p class="empty">No documents in folder</p>
-					{/if}
-				{/if}
-				<div class="import-upload">
-					<input type="file" accept=".pdf,.docx,.epub,application/epub+zip,.html,.htm,.txt,.md,.org,.adoc" bind:this={fileInput} onchange={() => {
-						const f = fileInput?.files?.[0];
-						if (f) pickUpload(f);
-						// Re-choosing the same file must fire change again.
-						if (fileInput) fileInput.value = '';
-					}} hidden />
-					<button class="import-upload-btn" onclick={() => fileInput?.click()}>Upload file</button>
+				<div class="kb-label">Documents</div>
+			{/if}
+			{#each documentFiles as file, i (file.name)}
+				<!-- svelte-ignore a11y_no_static_element_interactions -->
+				<div
+					class="import-file"
+					class:import-page--cursor={docHits.length + i === importCursor}
+					data-cursor={docHits.length + i}
+					role="button"
+					tabindex="0"
+					title="Open as a publication in the composer (nothing is signed)"
+					onclick={() => onopendocument?.(file.name)}
+					onkeydown={(e) => { if (e.key === 'Enter') onopendocument?.(file.name); }}
+				>
+					<span class="import-file-badge">{file.format}</span>
+					<span class="import-file-name">{file.name}</span>
+					<span class="import-file-size">{(file.size / 1024).toFixed(0)}KB</span>
+					<button
+						class="import-file-del"
+						class:import-file-del--armed={armedDelete === file.name}
+						title="Delete from the documents folder"
+						aria-label="Delete {file.name}"
+						onclick={(e) => { e.stopPropagation(); deleteDocument(file.name); }}
+					>{armedDelete === file.name ? 'delete?' : '×'}</button>
 				</div>
+			{/each}
+			{#if documentFiles.length === 0 && !importLoading}
+				<p class="empty">No documents in folder</p>
+			{/if}
+			<div class="import-upload">
+				<input type="file" accept=".pdf,.docx,.epub,application/epub+zip,.html,.htm,.txt,.md,.org,.adoc,.asciidoc,.rst" bind:this={fileInput} onchange={() => {
+					const f = fileInput?.files?.[0];
+					if (f) pickUpload(f);
+					// Re-choosing the same file must fire change again.
+					if (fileInput) fileInput.value = '';
+				}} hidden />
+				<button class="import-upload-btn" onclick={() => fileInput?.click()} disabled={importLoading}>Upload file</button>
 			</div>
-		{/if}
+		</div>
 	{:else}
 		<!-- Refs tab — held items from the reference pool, embedded so
 		     research-style use (search ↔ refs ↔ kb) cycles through the
@@ -1429,40 +1371,25 @@
 		color: var(--fg-muted);
 	}
 
-	/* Import header */
-	.import-header {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		padding: 6px 12px;
-		border-bottom: 1px solid var(--border);
-		font-size: var(--t-2xs);
+	.kb-label {
+		font-size: var(--t-3xs);
+		text-transform: uppercase;
+		letter-spacing: 0.07em;
+		color: var(--fg-muted);
+		padding: 8px 12px 4px;
 	}
-	.import-back {
+	.import-file-del {
 		background: none;
-		border: none;
-		color: var(--accent);
+		border: 1px solid transparent;
+		border-radius: var(--radius);
+		color: var(--fg-muted);
 		cursor: pointer;
 		font-size: var(--t-2xs);
-		padding: 2px 4px;
+		padding: 0 6px;
+		line-height: 1.4;
 	}
-	.import-page-count {
-		color: var(--fg-muted);
-		font-size: var(--t-3xs);
-		margin-left: auto;
-	}
-
-	/* Range input */
-	.range-input {
-		width: 80px;
-		font-size: var(--t-3xs);
-		padding: 3px 6px;
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		background: var(--bg-surface);
-		color: var(--fg);
-		font-family: var(--font-mono);
-	}
+	.import-file-del:hover { color: var(--red); border-color: var(--red); }
+	.import-file-del--armed { color: var(--red); border-color: var(--red); }
 
 	/* Import page cards */
 	.import-page {
@@ -1471,9 +1398,9 @@
 		gap: 8px;
 		padding: 8px 12px;
 		border-bottom: 1px solid var(--border);
+		cursor: pointer;
 	}
-	.import-page.checked { background: var(--bg-surface); }
-	.import-check { flex-shrink: 0; display: flex; align-items: center; }
+	.import-page:hover { background: var(--bg-surface); }
 	.import-page-content { flex: 1; min-width: 0; }
 	.import-page-header {
 		display: flex;
@@ -1498,10 +1425,5 @@
 		color: var(--fg-muted);
 		line-height: 1.4;
 		margin: 0;
-	}
-	.import-page-actions {
-		display: flex;
-		gap: 2px;
-		flex-shrink: 0;
 	}
 </style>

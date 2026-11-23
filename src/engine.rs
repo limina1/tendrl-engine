@@ -3393,6 +3393,36 @@ impl Engine {
         })
     }
 
+    /// Delete one file from the documents folder and its `doc:<name>:<page>`
+    /// vectors from the index. `name` is a bare basename (the caller strips
+    /// directory parts). Returns how many vectors were dropped.
+    pub async fn delete_document(&self, name: &str) -> Result<usize> {
+        let path = self.documents_dir.join(name);
+        if !path.is_file() {
+            return Err(EngineError::NotFound(format!("No document named {name}")));
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| EngineError::Database(format!("Failed to delete {name}: {e}")))?;
+
+        let Some(emb) = self.embedding.as_ref() else {
+            return Ok(0);
+        };
+        let prefix = format!("doc:{name}:");
+        let mut index = emb.write().await;
+        let keys: Vec<String> = index
+            .all_ids()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect();
+        for k in &keys {
+            index.remove(k)?;
+        }
+        if !keys.is_empty() {
+            index.save()?;
+        }
+        Ok(keys.len())
+    }
+
     /// Sync document embeddings: parse all docs, embed pages not yet in HNSW
     pub async fn sync_doc_embeddings(&self) -> Result<usize> {
         let emb = self

@@ -50,8 +50,8 @@ import type {
 	ButtonLabels,
 	EditorInsertMode,
 	ComposeDefaultMode,
-	ImportPage,
 	DocumentFile,
+	DocPageResult,
 	EmbeddingStatusResponse,
 	NetworkStatus,
 	NetworkMode,
@@ -882,10 +882,10 @@ function _createAppState() {
 
 	// --- Document import ---
 	let documentFiles: DocumentFile[] = $state([]);
-	let importPages: ImportPage[] = $state([]);
-	let importFilename = $state('');
+	/** Document pages the last semantic search matched (KB tab). */
+	let docHits: DocPageResult[] = $state([]);
 	let importLoading = $state(false);
-	/** The last EPUB opened as a publication: its title + the converter's
+	/** The last document opened as a publication: its title + the converter's
 	 *  report, for the import view's details list. */
 	let importPublicationResult: { filename: string; title: string; report: api.ImportReport } | null =
 		$state(null);
@@ -3402,14 +3402,7 @@ function _createAppState() {
 			const searchPubkeys = [...new Set(resp.results.map(r => r.author))];
 			api.prefetchProfiles(searchPubkeys);
 
-			if (resp.doc_results && resp.doc_results.length > 0) {
-				importPages = resp.doc_results.map(d => ({
-					page_num: d.page_num,
-					title: d.title ?? `${d.filename} p.${d.page_num}`,
-					content: d.content
-				}));
-				importFilename = resp.doc_results[0].filename;
-			}
+			docHits = resp.doc_results ?? [];
 
 			if (docMode === 'empty') {
 				const pubs = resp.results.filter(r => r.kind === 30040 && r.addr);
@@ -4516,62 +4509,9 @@ function _createAppState() {
 		try {
 			const resp = await api.listDocuments();
 			documentFiles = resp.files;
-			importPages = [];
-			importFilename = '';
 		} catch (e) {
 			console.error('List documents failed:', e);
 		}
-	}
-
-	async function handleImportFile(file: File) {
-		importLoading = true;
-		try {
-			const resp = await api.importDocument(file);
-			importFilename = resp.filename;
-			importPages = resp.pages;
-			handleListDocuments();
-		} catch (e) {
-			console.error('Import failed:', e);
-		} finally {
-			importLoading = false;
-		}
-	}
-
-	async function handleParseDocument(filename: string) {
-		importLoading = true;
-		try {
-			const resp = await api.parseDocument(filename);
-			importFilename = resp.filename;
-			importPages = resp.pages;
-		} catch (e) {
-			console.error('Parse failed:', e);
-		} finally {
-			importLoading = false;
-		}
-	}
-
-	function handleImportPageToContext(page: ImportPage) {
-		addToPool({
-			title: page.title ?? `Page ${page.page_num}`,
-			content: page.content,
-			tags: [{ name: 'source', value: importFilename }, { name: 'page', value: String(page.page_num) }],
-			original_content: page.content,
-			origin: 'import' as const
-		}, { context: true });
-		// Import pages are literals: the page text itself goes up.
-		const item = items.find((e) => e.origin === 'import' && e.in_context && e.content === page.content);
-		if (item) void setContextMembership(item, true);
-	}
-
-	function handleImportPageToCompose(page: ImportPage) {
-		addToPool({
-			title: page.title ?? `Page ${page.page_num}`,
-			content: page.content,
-			tags: [{ name: 'source', value: importFilename }, { name: 'page', value: String(page.page_num) }],
-			original_content: page.content,
-			origin: 'import' as const
-		}, { compose: true });
-		if (docMode !== 'compose') navigateToCompose();
 	}
 
 	/** Seed the composer with an imported publication: one AsciiDoc section
@@ -4618,12 +4558,15 @@ function _createAppState() {
 		return parts.join(' · ');
 	}
 
-	/** Upload an EPUB, convert it engine-side and open it in the composer. */
-	async function handleImportPublication(file: File, split: api.ImportSplit = 'auto'): Promise<boolean> {
+	/** Convert a document engine-side and open it in the composer: an upload
+	 *  (saved to the documents folder) or a file already there (its name). */
+	async function handleImportPublication(source: File | string, split: api.ImportSplit = 'auto'): Promise<boolean> {
+		if (importLoading) return false;
 		importLoading = true;
+		const filename = typeof source === 'string' ? source : source.name;
 		try {
-			const result = await api.importPublication(file, split);
-			importPublicationResult = { filename: file.name, title: result.title, report: result.report };
+			const result = await api.importPublication(source, split);
+			importPublicationResult = { filename, title: result.title, report: result.report };
 			openImportInComposer(result);
 			pushToast(importReportSummary(result), 'success', 5000);
 			void handleListDocuments();
@@ -4636,12 +4579,20 @@ function _createAppState() {
 		}
 	}
 
-	function handleImportPagesToContext(pages: ImportPage[]) {
-		for (const page of pages) handleImportPageToContext(page);
+	function handleOpenDocument(filename: string) {
+		return handleImportPublication(filename);
 	}
 
-	function handleImportPagesToCompose(pages: ImportPage[]) {
-		for (const page of pages) handleImportPageToCompose(page);
+	async function handleDeleteDocument(name: string) {
+		try {
+			await api.deleteDocument(name);
+			documentFiles = documentFiles.filter((f) => f.name !== name);
+			docHits = docHits.filter((h) => h.filename !== name);
+			pushToast(`Deleted ${name}`, 'success');
+		} catch (e) {
+			pushToast(api.errorMessage(e, `Delete ${name} failed`), 'error', 6000);
+		}
+		void handleListDocuments();
 	}
 
 	// ===================== Fetch =====================
@@ -5971,8 +5922,7 @@ function _createAppState() {
 
 		// Document import
 		get documentFiles() { return documentFiles; },
-		get importPages() { return importPages; },
-		get importFilename() { return importFilename; },
+		get docHits() { return docHits; },
 		get importPublicationResult() { return importPublicationResult; },
 		get importLoading() { return importLoading; },
 
@@ -6143,14 +6093,10 @@ function _createAppState() {
 		handleViewIgnored,
 		handleUnignore,
 		handleListDocuments,
-		handleImportFile,
-		handleParseDocument,
 		handleImportPublication,
 		openImportInComposer,
-		handleImportPageToContext,
-		handleImportPageToCompose,
-		handleImportPagesToContext,
-		handleImportPagesToCompose,
+		handleOpenDocument,
+		handleDeleteDocument,
 		handleFetchAuthors,
 		handleFetchFromRelay,
 		refreshChat,

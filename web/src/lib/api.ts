@@ -25,7 +25,6 @@ import type {
 	SessionRelays,
 	NetworkMode,
 	DocumentFile,
-	ImportResult,
 	IdentityStatus,
 	RepublishDiff,
 	HealthResponse,
@@ -1913,14 +1912,6 @@ export function listDocuments() {
 	return fetchJson<{ path: string; files: DocumentFile[]; count: number }>('/api/v1/documents');
 }
 
-export async function importDocument(file: File): Promise<ImportResult> {
-	const formData = new FormData();
-	formData.append('file', file);
-	const res = await fetch('/api/v1/import', { method: 'POST', body: formData });
-	if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
-	return res.json();
-}
-
 /** How deep the book's table of contents splits into sections. */
 export type ImportSplit = 'auto' | 'parts' | 'chapters';
 
@@ -1941,8 +1932,9 @@ export interface ImportReport {
 	warnings: string[];
 }
 
-/** An EPUB converted to an AsciiDoc publication, for the composer. Nothing is
- *  stored or signed by the import. */
+/** A document converted to a publication for the composer (EPUB → AsciiDoc
+ *  split at its TOC; anything else keeps its text, one section per page /
+ *  heading). Nothing is stored or signed by the import. */
 export interface ImportedPublication {
 	title: string;
 	/** 30040 tags as [name, value] pairs. */
@@ -1952,20 +1944,27 @@ export interface ImportedPublication {
 	report: ImportReport;
 }
 
-export async function importPublication(file: File, split: ImportSplit = 'auto'): Promise<ImportedPublication> {
+/** Convert a document into a publication: an upload (`File`, saved to the
+ *  documents folder) or a file already there (its name). */
+export async function importPublication(
+	source: File | string,
+	split: ImportSplit = 'auto'
+): Promise<ImportedPublication> {
 	const formData = new FormData();
-	formData.append('file', file);
+	if (typeof source === 'string') formData.append('filename', source);
+	else formData.append('file', source);
 	formData.append('split', split);
 	const res = await fetch('/api/v1/import/publication', { method: 'POST', body: formData });
 	if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 	return res.json();
 }
 
-export function parseDocument(filename: string) {
-	return fetchJson<ImportResult>('/api/v1/documents/parse', {
-		method: 'POST',
-		body: JSON.stringify({ filename })
-	});
+/** Delete a document from the folder (and its vectors from the index). */
+export function deleteDocument(name: string) {
+	return fetchJson<{ deleted: string; removed_vectors: number }>(
+		`/api/v1/documents/${encodeURIComponent(name)}`,
+		{ method: 'DELETE' }
+	);
 }
 
 // Fetch API
