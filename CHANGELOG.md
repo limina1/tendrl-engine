@@ -1,3 +1,7 @@
+## v0.23.2 — 2026-11-23
+
+- feat(kb): documents open as a publication; × deletes them
+
 ## v0.23.1 — 2026-11-20
 
 - feat(embeddings): delete the index or the model from Settings
