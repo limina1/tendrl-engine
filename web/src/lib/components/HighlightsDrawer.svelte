@@ -32,6 +32,8 @@
 		section_addr: string | null;
 		/** The highlight's style (`["highlighter", label, color]`), if any. */
 		highlighter?: Highlighter;
+		/** Made on an old version of its section (engine placement). */
+		stale?: boolean;
 	}
 
 	let {
@@ -43,6 +45,8 @@
 		onrefresh = null,
 		mypubkey = null,
 		labelFilter = $bindable(null),
+		hiddenAuthors = $bindable(new Set<string>()),
+		showOld = $bindable(false),
 		onrestyle = null,
 		onadopt = null,
 		ondelete = null,
@@ -69,6 +73,10 @@
 		/** Label filter (`null` = all, `''` = plain only) — the reader paints
 		 *  only the matching highlights too. */
 		labelFilter?: string | null;
+		/** Authors whose highlights are hidden — in the reader and greyed here. */
+		hiddenAuthors?: Set<string>;
+		/** Show highlights made on an old version of their section. */
+		showOld?: boolean;
 		/** Republish one of yours with a new style (`null` = plain). */
 		onrestyle?: ((id: string, highlighter: Highlighter | null) => Promise<void>) | null;
 		/** Someone else's style → the next capture starts with it. */
@@ -176,6 +184,7 @@
 		const h = highlights.find((x) => x.id === id);
 		if (!h) return;
 		if (labelFilter !== null && (h.highlighter?.label ?? '') !== labelFilter) labelFilter = null;
+		if (h.stale && !showOld) showOld = true;
 		if (!expanded.has(h.pubkey)) expanded = new Set([...expanded, h.pubkey]);
 		select(h);
 		flashing = h.id;
@@ -208,11 +217,20 @@
 		out.sort((a, b) => a.label.localeCompare(b.label));
 		return { list: out, plain };
 	});
+	const staleCount = $derived(highlights.filter((h) => h.stale).length);
 	const visible = $derived(
-		labelFilter === null
-			? highlights
-			: highlights.filter((h) => (h.highlighter?.label ?? '') === labelFilter)
+		highlights.filter(
+			(h) =>
+				(showOld || !h.stale) &&
+				(labelFilter === null || (h.highlighter?.label ?? '') === labelFilter)
+		)
 	);
+	function toggleAuthor(pubkey: string) {
+		const next = new Set(hiddenAuthors);
+		if (next.has(pubkey)) next.delete(pubkey);
+		else next.add(pubkey);
+		hiddenAuthors = next;
+	}
 
 	async function republish(h: DrawerHighlight) {
 		if (!onrestyle || restyling) return;
@@ -326,6 +344,16 @@
 			/>
 			<span class="hl-alpha__v">{highlightDisplay.alpha}%</span>
 		</label>
+		{#if staleCount > 0}
+			<button
+				class="hl-filter hl-old-toggle"
+				class:on={showOld}
+				aria-pressed={showOld}
+				onclick={() => (showOld = !showOld)}
+				title="Highlights made on an earlier version of their section — the text may have changed since"
+				>{showOld ? 'showing' : 'hiding'} {staleCount} from old versions</button
+			>
+		{/if}
 		{#if labels.list.length}
 			<div class="hl-filters" role="group" aria-label="Filter by highlighter">
 				<button class="hl-filter" class:on={labelFilter === null} onclick={() => (labelFilter = null)}
@@ -355,13 +383,23 @@
 	<ul class="hl-authors" bind:this={listEl}>
 		{#each groups as group (group.pubkey)}
 			{@const isOpen = expanded.has(group.pubkey)}
-			<li class="hl-author">
+			{@const hidden = hiddenAuthors.has(group.pubkey)}
+			<li class="hl-author" class:hidden>
+				<div class="hl-author-head">
+				<button
+					class="hl-swatch-btn"
+					onclick={() => toggleAuthor(group.pubkey)}
+					aria-pressed={!hidden}
+					aria-label={hidden ? 'Show this author\'s highlights' : 'Hide this author\'s highlights'}
+					title={hidden ? 'Hidden in the text — click to show' : 'Shown in the text — click to hide'}
+				>
+					<span class="hl-swatch" style="background: {hidden ? 'transparent' : group.swatch}; border-color: {group.swatch};"></span>
+				</button>
 				<button
 					class="hl-author-row"
 					onclick={() => toggle(group.pubkey)}
 					aria-expanded={isOpen}
 				>
-					<span class="hl-swatch" style="background: {group.swatch};"></span>
 					{#if hasAuthorName(group.pubkey)}
 						<span class="hl-author-name" title={group.pubkey}>
 							{getAuthorDisplayName(group.pubkey)}
@@ -372,6 +410,7 @@
 					<span class="hl-count">{group.highlights.length}</span>
 					<span class="hl-chevron" class:open={isOpen}>▸</span>
 				</button>
+				</div>
 				{#if isOpen}
 					<ul class="hl-entries">
 						{#each group.highlights as entry (entry.id)}
@@ -399,6 +438,9 @@
 										style="background: {entry.highlighter?.color ?? group.stripe};"
 									></span>
 									<span class="hl-body">
+										{#if entry.stale}
+											<span class="hl-old" title="Made on an earlier version of this section">old version</span>
+										{/if}
 										{#if entry.highlighter?.label}
 											<span class="hl-label" style={markSampleStyle(entry.highlighter)}
 												>{entry.highlighter.label}</span
@@ -891,11 +933,50 @@
 	.hl-author-row:hover {
 		background: var(--bg-surface);
 	}
+	.hl-author-head {
+		display: flex;
+		align-items: center;
+	}
+	.hl-author-head .hl-author-row {
+		flex: 1;
+		min-width: 0;
+		padding-left: 4px;
+	}
+	.hl-swatch-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 6px 2px 6px 10px;
+		background: transparent;
+		border: none;
+		cursor: pointer;
+	}
 	.hl-swatch {
 		width: 10px;
 		height: 10px;
 		border-radius: 2px;
 		flex-shrink: 0;
+		border: 1.5px solid transparent;
+		box-sizing: border-box;
+	}
+	.hl-swatch-btn:hover .hl-swatch {
+		outline: 1px solid var(--base5);
+		outline-offset: 1px;
+	}
+	.hl-author.hidden .hl-author-row,
+	.hl-author.hidden .hl-entries {
+		opacity: 0.45;
+	}
+	.hl-old-toggle {
+		align-self: flex-start;
+	}
+	.hl-old {
+		align-self: flex-start;
+		padding: 0 5px;
+		border: 1px dashed var(--base5);
+		border-radius: 2px;
+		color: var(--base5);
+		font-size: calc(var(--t-xs) - 2px);
 	}
 	.hl-author-pk {
 		background: transparent;

@@ -345,6 +345,7 @@
 				for (const m of matched) byAddr[m].push(ev);
 			}
 			discussionEvents = byAddr;
+			hlPlacement = resp.highlight_placement ?? {};
 			void loadHighlightAttached(
 				resp.events.filter((ev) => ev.kind === 9802).map((ev) => ev.id)
 			);
@@ -610,8 +611,17 @@
 	// also filters what the reader paints; a mark clicked in the text opens
 	// the drawer on it (`focusHighlight`, imperative).
 	let hlLabelFilter = $state<string | null>(null);
+	// Per-author visibility (the drawer's swatches) and whether highlights
+	// made on an old version of their section show at all (default: no).
+	let hlHiddenAuthors = $state<Set<string>>(new Set());
+	let hlShowOld = $state(false);
+	// Engine placement per highlight id: the section it renders in + whether
+	// it was made on an old version (discussions/list `highlight_placement`).
+	let hlPlacement = $state<Record<string, api.HighlightPlacement>>({});
 	let drawerRef = $state<{ focusHighlight: (id: string) => void } | undefined>();
-	function passesLabelFilter(ev: { tags: string[][] }): boolean {
+	function passesLabelFilter(ev: { id: string; pubkey: string; tags: string[][] }): boolean {
+		if (hlHiddenAuthors.has(ev.pubkey)) return false;
+		if (!hlShowOld && hlPlacement[ev.id]?.stale) return false;
 		return hlLabelFilter === null || (highlighterFromTags(ev.tags)?.label ?? '') === hlLabelFilter;
 	}
 	function onReaderClick(e: MouseEvent) {
@@ -864,9 +874,15 @@
 			// exact positions instead of substring-guessing.
 			out.push(highlightFromEvent(ev));
 		};
-		for (const ev of discussionEvents[addrKey(addr)] ?? []) push(ev);
+		const key = addrKey(addr);
+		for (const ev of discussionEvents[key] ?? []) push(ev);
 		if (publication) {
-			for (const ev of discussionEvents[addrKey(publication.addr)] ?? []) push(ev);
+			// A document-level highlight paints only in the section the engine
+			// placed it in (unplaced: offered to every section, as before).
+			for (const ev of discussionEvents[addrKey(publication.addr)] ?? []) {
+				const at = hlPlacement[ev.id]?.section;
+				if (at === undefined || at === key) push(ev);
+			}
 		}
 		return out;
 	}
@@ -892,10 +908,16 @@
 			seen.add(ev.id);
 			out.push({ ...highlightFromEvent(ev), created_at: ev.created_at });
 		};
-		for (const ev of discussionEvents[addrKey(addr)] ?? []) push(ev);
+		const key = addrKey(addr);
+		for (const ev of discussionEvents[key] ?? []) push(ev);
 		if (publication && content) {
 			for (const ev of discussionEvents[addrKey(publication.addr)] ?? []) {
 				if (ev.kind !== 9802) continue;
+				const at = hlPlacement[ev.id]?.section;
+				if (at !== undefined) {
+					if (at === key) push(ev);
+					continue;
+				}
 				const needle = (ev.content ?? '').trim().toLowerCase();
 				if (needle && content.includes(needle)) push(ev);
 			}
@@ -1236,8 +1258,9 @@
 		}
 		const out: DrawerHighlight[] = [];
 		for (const ev of byId.values()) {
-			const needle = (ev.content ?? '').trim().toLowerCase();
-			let sectionAddr: string | null = null;
+			const placed = hlPlacement[ev.id];
+			const needle = placed ? '' : (ev.content ?? '').trim().toLowerCase();
+			let sectionAddr: string | null = placed?.section ?? null;
 			if (needle) {
 				for (const s of pristineSections) {
 					if ((s.content ?? '').toLowerCase().includes(needle)) {
@@ -1252,7 +1275,8 @@
 				content: ev.content ?? '',
 				created_at: ev.created_at,
 				section_addr: sectionAddr,
-				highlighter: highlighterFromTags(ev.tags)
+				highlighter: highlighterFromTags(ev.tags),
+				stale: placed?.stale ?? false
 			});
 		}
 		return out.sort((a, b) => b.created_at - a.created_at);
@@ -1278,11 +1302,14 @@
 	function scrollToHighlight(highlightId: string, sectionAddr: string | null) {
 		// Step 1: if the highlight lives in a section the pager isn't
 		// currently showing, switch to it and into paginated view first.
+		// Scroll view stays scroll view: load + scroll the section in place.
 		if (sectionAddr) {
 			const idx = sectionIndexForAddr(sectionAddr);
-			if (idx >= 0 && currentSection !== idx) {
+			if (idx >= 0 && viewMode === 'continuous') {
+				handleLoadSection(idx);
+				continuousView?.scrollToSection(idx);
+			} else if (idx >= 0 && currentSection !== idx) {
 				currentSection = idx;
-				viewMode = 'paginated';
 			}
 		}
 		// Step 2: wait one frame so the DOM has settled, then locate the
@@ -1290,16 +1317,23 @@
 		// selector — `data-hl-ids` is a space-separated id list for
 		// composite-highlight forward compatibility, even though today's
 		// segmenter only ever puts one id per mark.
-		requestAnimationFrame(() => {
-			const safeId = highlightId.replace(/"/g, '\\"');
-			const mark = document.querySelector<HTMLElement>(
+		// The section may still be loading / resolving its spans: retry a
+		// few frames before giving up (the section itself is in view).
+		const safeId = highlightId.replace(/"/g, '\\"');
+		let tries = 0;
+		const attempt = () => {
+			const mark = (contentWrap ?? document).querySelector<HTMLElement>(
 				`mark.hl-overlay[data-hl-ids~="${safeId}"]`
 			);
-			if (!mark) return;
+			if (!mark) {
+				if (++tries < 30) setTimeout(attempt, 80);
+				return;
+			}
 			mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
 			mark.classList.add('hl-flash');
 			setTimeout(() => mark.classList.remove('hl-flash'), 1200);
-		});
+		};
+		requestAnimationFrame(attempt);
 	}
 
 	// When parsedHighlightId is present, fetch the highlight event and
@@ -3499,6 +3533,8 @@
 		mypubkey={app.identityStatus?.pubkey ?? null}
 		bind:this={drawerRef}
 		bind:labelFilter={hlLabelFilter}
+		bind:hiddenAuthors={hlHiddenAuthors}
+		bind:showOld={hlShowOld}
 		onrestyle={canSignNow ? restyleHighlight : null}
 		onadopt={adoptHighlighter}
 		ondelete={canSignNow ? deleteHighlight : null}

@@ -2657,6 +2657,17 @@ export interface DiscussionsListResponse {
 	/** Flat NIP-22 thread forest, built engine-side when `threaded` was set on
 	 *  an *event-id* query (no address to group by). Absent otherwise. */
 	threads?: ThreadNode[];
+	/** Per kind-9802 id (address queries): the section it renders in and
+	 *  whether it was made on an old version of that section. */
+	highlight_placement?: Record<string, HighlightPlacement>;
+}
+
+/** Engine-decided placement of one highlight (`discussions::place_highlights`). */
+export interface HighlightPlacement {
+	/** Section coordinate it renders in, or null (in no section's text). */
+	section: string | null;
+	/** Made on a version of its section other than the newest stored one. */
+	stale: boolean;
 }
 
 export function getDiscussionList(
