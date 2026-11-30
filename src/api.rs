@@ -5986,7 +5986,8 @@ pub struct HighlightsAttachedRequest {
 }
 
 /// POST /api/v1/highlights/attached — what hangs off each highlight: its
-/// author's annotation (a kind-30041 anchored to it, the "why", for
+/// author's annotation (`annotation`; every annotation by anyone in
+/// `annotations`, the author's first) (a kind-30041 anchored to it, the "why", for
 /// knowledge-base clients) and the kind-1111 comments on it (social,
 /// threaded engine-side). Keyed by highlight id.
 pub async fn highlights_attached_handler(
@@ -6031,6 +6032,10 @@ pub async fn highlights_attached_handler(
             .and_then(|h| h.get("pubkey").and_then(Value::as_str))
             .unwrap_or("");
         let annotation = crate::discussions::annotation_for(id, author, &events).cloned();
+        let annotations: Vec<Value> = crate::discussions::annotations_for(id, author, &events)
+            .into_iter()
+            .cloned()
+            .collect();
         let comments: Vec<Value> = events
             .iter()
             .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(1111))
@@ -6042,6 +6047,7 @@ pub async fn highlights_attached_handler(
             id.clone(),
             json!({
                 "annotation": annotation,
+                "annotations": annotations,
                 "comments": crate::discussions::build_thread(&comments),
                 "comment_count": count,
             }),

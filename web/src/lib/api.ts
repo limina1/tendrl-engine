@@ -2949,6 +2949,8 @@ export function restyleHighlight(req: {
 export interface HighlightAttached {
 	/** The highlighter's own annotation — a kind-30041 parented on the 9802. */
 	annotation: DiscussionEvent | null;
+	/** Every annotation on the 9802 (anyone's), the highlighter's first. */
+	annotations?: DiscussionEvent[];
 	/** Kind-1111 comments rooted at the 9802, threaded engine-side. */
 	comments: import('./discussions/thread').ThreadNode[];
 	comment_count: number;
