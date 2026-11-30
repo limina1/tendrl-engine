@@ -11,6 +11,7 @@
 
 import { parser as md, GFM } from '@lezer/markdown';
 import type { BaseImpl, StyleSpan } from '../registry';
+import { LINKABLE } from './lines';
 
 const parser = md.configure(GFM);
 
@@ -66,6 +67,9 @@ function spans(text: string): StyleSpan[] {
 		enter(node) {
 			const cls = CLASS[node.name];
 			if (cls && node.to > node.from) out.push({ start: node.from, end: node.to, cls });
+			if (node.name === 'Image') out.push({ start: node.from, end: node.to, cls: 'image' });
+			if (node.name === 'URL' && LINKABLE.test(text.slice(node.from, node.to)))
+				out.push({ start: node.from, end: node.to, cls: 'href' });
 			if (node.name === 'Paragraph') paragraphs.push([node.from, node.to]);
 			else if (node.name === 'HardBreak') hard.push([node.from, node.to]);
 		}

@@ -43,6 +43,9 @@
 		type Footnote
 	} from '$lib/reader/xref';
 	import Self from './RichContent.svelte';
+	import { hostOf, linkAt, linkTargets, type LinkTarget } from '$lib/layers/links';
+	import { mediaPrefs } from '$lib/media-prefs.svelte';
+	import { untrack } from 'svelte';
 
 	const app = getAppState();
 
@@ -132,6 +135,22 @@
 			? layoutSegments(segmentsFlat, tableLayout(content, styles), fenceLayout(content, styles))
 			: layoutSegments(segmentsFlat, [])
 	);
+
+	// Links a base found (lib/layers/links): their runs render as anchors,
+	// an image shows after its last run (host-gated, see media-prefs).
+	const links = $derived(styles.length ? linkTargets(content, styles) : []);
+	const imageAt = $derived(new Map(links.filter((l) => l.image).map((l) => [l.end, l])));
+	$effect(() => {
+		if (imageAt.size) untrack(() => mediaPrefs.ensureLoaded());
+	});
+	async function alwaysShow(url: string) {
+		try {
+			await mediaPrefs.update({ add: [url] });
+			app.pushToast(`Images from ${hostOf(url)} now load automatically`, 'success');
+		} catch (e) {
+			app.pushToast(`Couldn't add ${hostOf(url)}`, 'error');
+		}
+	}
 
 	// Progress is reported by the embed/quote/slot cards themselves (each knows
 	// when it's still fetching a not-local event from relays — the actually-slow
@@ -351,7 +370,11 @@
      source span) so selection capture can map DOM positions back to UTF-16
      content offsets. Text runs get a style-free wrapper span for the same
      reason — inline and inert inside the pre-wrap. -->
-{#snippet atom(seg: ContentSegment)}{#if seg.type === 'ref'}{#if seg.ref.kind === 'embed' || seg.ref.kind === 'quote' || seg.ref.kind === 'slot'}<span data-src-start={seg.srcStart} data-src-end={seg.srcEnd}><EmbedCard ref={seg.ref} onopen={openRef} {resolution} /></span>{:else}<button class="nd-ref nd-ref--{seg.ref.kind} {styleClass(seg.styles) ?? ''}" class:nd-unresolved={!seg.ref.found} class:nd-backfilling={backfilling && !seg.ref.found} data-src-start={seg.srcStart} data-src-end={seg.srcEnd} onclick={(e) => openRef(seg.ref, e)} onmouseenter={(e) => showPreview(e, seg.ref)} onmouseleave={hidePreview} onfocus={(e) => showPreview(e, seg.ref)} onblur={hidePreview} disabled={!seg.ref.coord && !(seg.ref.event_kind === 0 && seg.ref.author_pubkey) && !seg.ref.event_id && seg.ref.kind !== 'wiki'} title={refTitle(seg.ref)}>{seg.ref.kind === 'mention' ? '@' : ''}{seg.ref.label}</button>{/if}{:else if seg.type === 'token'}{#if seg.kind === 'wiki'}<button class="nd-token nd-token--wiki nd-token--live {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="wiki: {seg.target} — resolving… click to search" onclick={() => app.openSearchFor(`k:30818 d:${seg.target}`, seg.target)}>{seg.display || seg.target}</button>{:else}<span class="nd-token nd-token--{seg.kind} {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="{seg.kind}: {seg.target} — resolving…">{seg.display || seg.target}</span>{/if}{:else if seg.type === 'text'}{@const fn = fnAt.get(seg.srcStart)}{#if fn}<button class="rd-fn" data-src-start={fn.start} data-src-end={fn.end} aria-label="Footnote {fn.n}" aria-expanded={fnOpen?.fn.start === fn.start} onclick={(e) => toggleFootnote(e, fn)}>{fn.n}</button>{/if}<!-- svelte-ignore a11y_no_noninteractive_tabindex --><span class={styleClass(seg.styles)} data-src-start={seg.srcStart} data-anchor-id={localAnchors.length ? anchorIdsIn(localAnchors, seg.srcStart, seg.srcEnd) : undefined} role={seg.styles?.includes('xref') ? 'link' : undefined} tabindex={seg.styles?.includes('xref') ? 0 : undefined}>{seg.text}</span>{/if}{/snippet}
+{#snippet atom(seg: ContentSegment)}{#if seg.type === 'ref'}{#if seg.ref.kind === 'embed' || seg.ref.kind === 'quote' || seg.ref.kind === 'slot'}<span data-src-start={seg.srcStart} data-src-end={seg.srcEnd}><EmbedCard ref={seg.ref} onopen={openRef} {resolution} /></span>{:else}<button class="nd-ref nd-ref--{seg.ref.kind} {styleClass(seg.styles) ?? ''}" class:nd-unresolved={!seg.ref.found} class:nd-backfilling={backfilling && !seg.ref.found} data-src-start={seg.srcStart} data-src-end={seg.srcEnd} onclick={(e) => openRef(seg.ref, e)} onmouseenter={(e) => showPreview(e, seg.ref)} onmouseleave={hidePreview} onfocus={(e) => showPreview(e, seg.ref)} onblur={hidePreview} disabled={!seg.ref.coord && !(seg.ref.event_kind === 0 && seg.ref.author_pubkey) && !seg.ref.event_id && seg.ref.kind !== 'wiki'} title={refTitle(seg.ref)}>{seg.ref.kind === 'mention' ? '@' : ''}{seg.ref.label}</button>{/if}{:else if seg.type === 'token'}{#if seg.kind === 'wiki'}<button class="nd-token nd-token--wiki nd-token--live {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="wiki: {seg.target} — resolving… click to search" onclick={() => app.openSearchFor(`k:30818 d:${seg.target}`, seg.target)}>{seg.display || seg.target}</button>{:else}<span class="nd-token nd-token--{seg.kind} {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="{seg.kind}: {seg.target} — resolving…">{seg.display || seg.target}</span>{/if}{:else if seg.type === 'text'}{@const fn = fnAt.get(seg.srcStart)}{#if fn}<button class="rd-fn" data-src-start={fn.start} data-src-end={fn.end} aria-label="Footnote {fn.n}" aria-expanded={fnOpen?.fn.start === fn.start} onclick={(e) => toggleFootnote(e, fn)}>{fn.n}</button>{/if}{@const lk = links.length ? linkAt(links, seg.srcStart) : undefined}{#if lk}<a class={styleClass(seg.styles)} data-src-start={seg.srcStart} href={lk.href} target="_blank" rel="noopener noreferrer" title={lk.href}>{seg.text}</a>{:else}<!-- svelte-ignore a11y_no_noninteractive_tabindex --><span class={styleClass(seg.styles)} data-src-start={seg.srcStart} data-anchor-id={localAnchors.length ? anchorIdsIn(localAnchors, seg.srcStart, seg.srcEnd) : undefined} role={seg.styles?.includes('xref') ? 'link' : undefined} tabindex={seg.styles?.includes('xref') ? 0 : undefined}>{seg.text}</span>{/if}{@const im = imageAt.get(seg.srcEnd)}{#if im}{@render image(im)}{/if}{/if}{/snippet}
+<!-- An image after its source run: inline when its host is on the auto-load
+     list (or it was shown once this session), else a show / always control.
+     A zero-width atomic stamp, so selection capture never counts it. -->
+{#snippet image(im: LinkTarget)}<span class="ly-img" data-src-start={im.end} data-src-end={im.end} contenteditable="false">{#if mediaPrefs.allows(im.href)}<a href={im.href} target="_blank" rel="noopener noreferrer" title={im.href}><img src={im.href} alt="" loading="lazy" referrerpolicy="no-referrer" /></a>{:else if mediaPrefs.loaded}<span class="ly-img__ask"><span class="ly-img__host">image · {hostOf(im.href)}</span><button class="ly-img__btn" onclick={() => mediaPrefs.showOnce(im.href)} title="Load this image once">show</button><button class="ly-img__btn" onclick={() => alwaysShow(im.href)} title="Add {hostOf(im.href)} to the hosts images load from automatically (Settings › Media)">always show from {hostOf(im.href)}</button></span>{/if}</span>{/snippet}
 <!-- A highlight is a <mark> AROUND its parts (text runs + any ref/token it
      spans), so a wikilink under a highlight stays a live link. The mark
      carries no data-src-end: selection capture resolves the innermost stamped
@@ -386,6 +409,45 @@
 {/if}
 
 <style>
+	.ly-img {
+		display: block;
+		margin: 0.4em 0;
+		white-space: normal;
+	}
+	.ly-img img {
+		display: block;
+		max-width: 100%;
+		max-height: 70vh;
+		border-radius: var(--r-sm);
+	}
+	.ly-img__ask {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		padding: 4px 8px;
+		font-family: var(--font-mono);
+		font-size: var(--t-3xs, 11px);
+		color: var(--base5);
+		border: 1px dashed var(--panel-border);
+		border-radius: var(--r-sm);
+	}
+	.ly-img__btn {
+		font: inherit;
+		padding: 1px 6px;
+		color: var(--fg-muted, var(--fg));
+		background: transparent;
+		border: 1px solid var(--panel-border);
+		border-radius: var(--r-sm);
+		cursor: pointer;
+	}
+	.ly-img__btn:hover {
+		color: var(--fg);
+		border-color: var(--base5);
+	}
+	a.ly {
+		cursor: pointer;
+	}
 	/* Body text. The `--rd-*` custom properties come from the enclosing reading
 	   container (see theme/reading.svelte.ts); every fallback is the old UI-chrome
 	   value, so a body rendered OUTSIDE a reading surface (compose preview,

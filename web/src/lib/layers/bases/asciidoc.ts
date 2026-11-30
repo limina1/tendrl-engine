@@ -29,6 +29,7 @@ import {
 	maskNostrdown,
 	push,
 	scanBareUrls,
+	LINKABLE,
 	splitLines,
 	type Line
 } from './lines';
@@ -270,6 +271,13 @@ function scanInline(line: string, base: number, out: StyleSpan[], from = 0, nest
 		const targetAt = s + m[0].indexOf(target, m[1] ? m[1].length : (m[3]?.length ?? 0));
 		push(out, base + s, base + e, 'link');
 		if (target) push(out, base + targetAt, base + targetAt + target.length, 'url');
+		// The address it opens: a scheme macro's is `scheme:target`
+		// (`https://…[label]`), a `link:` / `image:` macro's is its target.
+		const hrefAt = m[1] ? s : targetAt;
+		const href = line.slice(hrefAt, targetAt + target.length);
+		if (target && (m[1] || m[3] === 'link' || m[3] === 'image') && LINKABLE.test(href))
+			push(out, base + hrefAt, base + targetAt + target.length, 'href');
+		if (m[3] === 'image') push(out, base + s, base + e, 'image');
 		// A labelled link reads as its label: the scheme / macro name in front
 		// of the target (`https:`, `link:`, `xref:`) is a marker too, so the
 		// rendered view hides it along with the target.

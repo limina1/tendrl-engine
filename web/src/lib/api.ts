@@ -4705,3 +4705,15 @@ export function reviewMergeRequest(id: string): Promise<MergeReview> {
 	return fetchJson(`/api/v1/merge-requests/${encodeURIComponent(id)}/diff`);
 }
 
+
+/** Hosts the reader loads images from without asking (`<data_dir>/media.json`). */
+export interface MediaPrefs {
+	image_hosts: string[];
+}
+export function getMediaPrefs(): Promise<MediaPrefs> {
+	return fetchJson('/api/v1/media/prefs');
+}
+/** Add / remove hosts (a URL's host is taken); answers with the list. */
+export function updateMediaPrefs(change: { add?: string[]; remove?: string[] }): Promise<MediaPrefs> {
+	return fetchJson('/api/v1/media/prefs', { method: 'PUT', body: JSON.stringify(change) });
+}

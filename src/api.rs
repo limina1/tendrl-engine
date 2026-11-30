@@ -1410,6 +1410,38 @@ pub async fn feed_kinds_put_handler(
     Ok(Json(prefs.view()))
 }
 
+/// `GET /api/v1/media/prefs` — the hosts the reader loads images from.
+pub async fn media_prefs_get_handler(
+    State(engine): State<AppState>,
+) -> Result<Json<crate::media_prefs::MediaPrefs>, EngineError> {
+    Ok(Json(crate::media_prefs::MediaPrefs::load(engine.data_dir())))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaPrefsUpdate {
+    /// Hosts (or URLs — their host is taken) to trust for images.
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// `PUT /api/v1/media/prefs` — add / remove image hosts; answers with the list.
+pub async fn media_prefs_put_handler(
+    State(engine): State<AppState>,
+    Json(update): Json<MediaPrefsUpdate>,
+) -> Result<Json<crate::media_prefs::MediaPrefs>, EngineError> {
+    let mut prefs = crate::media_prefs::MediaPrefs::load(engine.data_dir());
+    for h in &update.remove {
+        prefs.remove_host(h);
+    }
+    for h in &update.add {
+        prefs.add_host(h)?;
+    }
+    prefs.save(engine.data_dir())?;
+    Ok(Json(prefs))
+}
+
 /// The feed-row shape of a publication (`PublicationSummary` on the web):
 /// header fields + provenance + the local/contained-in derivations. Shared
 /// by the feed listing and the bookshelf so both render the same row.
