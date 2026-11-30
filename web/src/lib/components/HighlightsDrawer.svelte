@@ -53,7 +53,9 @@
 		attached = {},
 		canSign = false,
 		oncomment = null,
-		onannotate = null
+		onannotate = null,
+		onmenu = null,
+		onprofile = null
 	}: {
 		highlights: DrawerHighlight[];
 		/** What the list is narrowed to (e.g. "this page"); `null` = everything. */
@@ -91,6 +93,10 @@
 		oncomment?: ((id: string, text: string) => Promise<void>) | null;
 		/** Annotate your own highlight — why it was made (kind 30041). */
 		onannotate?: ((id: string, text: string) => Promise<void>) | null;
+		/** Open the event menu on one highlight (the kind-9802). */
+		onmenu?: ((id: string) => void) | null;
+		/** Open an author's profile page. */
+		onprofile?: ((pubkey: string) => void) | null;
 	} = $props();
 
 	// One panel open at a time, under its entry: the comment thread + reply
@@ -396,17 +402,22 @@
 					<span class="hl-swatch" style="background: {hidden ? 'transparent' : group.swatch}; border-color: {group.swatch};"></span>
 				</button>
 				<button
-					class="hl-author-row"
-					onclick={() => toggle(group.pubkey)}
-					aria-expanded={isOpen}
+					class="hl-author-link"
+					onclick={() => (onprofile ? onprofile(group.pubkey) : toggle(group.pubkey))}
+					title={onprofile ? `Open profile — ${group.pubkey}` : group.pubkey}
 				>
 					{#if hasAuthorName(group.pubkey)}
-						<span class="hl-author-name" title={group.pubkey}>
-							{getAuthorDisplayName(group.pubkey)}
-						</span>
+						<span class="hl-author-name">{getAuthorDisplayName(group.pubkey)}</span>
 					{:else}
 						<code class="hl-author-pk">{short(group.pubkey, 16)}</code>
 					{/if}
+				</button>
+				<button
+					class="hl-author-row"
+					onclick={() => toggle(group.pubkey)}
+					aria-expanded={isOpen}
+					aria-label="{isOpen ? 'Collapse' : 'Expand'} highlights ({group.highlights.length})"
+				>
 					<span class="hl-count">{group.highlights.length}</span>
 					<span class="hl-chevron" class:open={isOpen}>▸</span>
 				</button>
@@ -460,6 +471,18 @@
 										><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" /></svg
 									>{#if att?.comment_count}<span class="hl-icon__n">{att.comment_count}</span>{/if}
 								</button>
+								{#if onmenu}
+									<button
+										class="hl-icon"
+										onclick={() => onmenu?.(entry.id)}
+										aria-label="Event menu"
+										title="Open this highlight's event menu"
+									>
+										<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
+											><path d="M3 4.5h10M3 8h10M3 11.5h10" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg
+										>
+									</button>
+								{/if}
 								{#if mine && onannotate}
 									<button
 										class="hl-icon"
@@ -939,8 +962,26 @@
 	}
 	.hl-author-head .hl-author-row {
 		flex: 1;
-		min-width: 0;
+		justify-content: flex-end;
+		min-width: 2.5rem;
 		padding-left: 4px;
+	}
+	.hl-author-link {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+		max-width: 70%;
+		padding: 6px 4px;
+		background: transparent;
+		border: none;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.hl-author-link:hover .hl-author-name,
+	.hl-author-link:hover .hl-author-pk {
+		color: var(--fg);
+		text-decoration: underline;
 	}
 	.hl-swatch-btn {
 		display: inline-flex;

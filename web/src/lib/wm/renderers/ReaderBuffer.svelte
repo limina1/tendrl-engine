@@ -20,7 +20,7 @@
 	import FocusGraph, { type GraphNode } from '$lib/components/FocusGraph.svelte';
 	import SectionCard from '$lib/components/SectionCard.svelte';
 	import NoteView from '$lib/components/NoteView.svelte';
-	import type { NostrEvent } from '$lib/types';
+	import type { NostrEvent, SearchResult } from '$lib/types';
 	import ProfileName from '$lib/components/ProfileName.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
 	import { getActiveStore, type NavAction } from '../buffer-store.svelte';
@@ -62,6 +62,7 @@
 	import NarrationControls from '$lib/components/NarrationControls.svelte';
 	import * as nar from '$lib/narration.svelte';
 	import * as history from '$lib/history.svelte';
+	import CoverImage from '$lib/components/CoverImage.svelte';
 	import HighlightsDrawer, {
 		type DrawerHighlight
 	} from '$lib/components/HighlightsDrawer.svelte';
@@ -236,6 +237,8 @@
 		/** summary/description tag off an index event — only the root's is
 		 *  surfaced (the reader's summary drawer). */
 		summary?: string | null;
+		/** The index event's cover — only the root's is shown (title card). */
+		image?: string | null;
 		isIndex: boolean;
 		content: string | null;
 		/** addr-keys of children, in tree order (from the index event). */
@@ -1660,7 +1663,7 @@
 				addr: root.addr,
 				title: root.title,
 				summary: root.summary ?? null,
-				image: null,
+				image: root.image ?? null,
 				author_pubkey: root.addr.pubkey,
 				version: null,
 				created_at: 0,
@@ -1777,6 +1780,7 @@
 					addr: ev.addr,
 					title: ev.title,
 					summary: ev.summary ?? null,
+					image: ev.image ?? null,
 					isIndex: true,
 					status: 'loaded',
 					childKeys: ev.children.map((c) => addrKey(c.addr)),
@@ -3063,7 +3067,7 @@
 								: 'Sign in to narrate'}
 						>narrate</button>
 					{/if}
-					{#if publication?.summary}
+					{#if publication?.summary || publication?.image}
 						<button
 							class:active={summaryOpen}
 							onclick={() => (summaryOpen = !summaryOpen)}
@@ -3315,9 +3319,42 @@
 				onclose={() => (graphOpen = false)}
 			/>
 		{/if}
-		{#if publication}
-			{#if publication.summary && summaryOpen}
-				<p class="title-summary">{publication.summary}</p>
+		{#if publication && (publication.summary || publication.image)}
+			<!-- Title card: the cover (its `image` tag, host-gated) beside the
+			     summary, folded to one chip with ▴ (the tools sheet's
+			     `summary` toggle drives the same state). -->
+			{#if summaryOpen}
+				<!-- The whole card folds on click (not when the click ends a text
+				     selection; the cover's show / always stop their own clicks). -->
+				<div
+					class="title-card"
+					role="button"
+					tabindex="0"
+					aria-expanded="true"
+					title="Fold the cover and summary"
+					onclick={() => {
+						const sel = window.getSelection();
+						if (sel && !sel.isCollapsed) return;
+						summaryOpen = false;
+					}}
+					onkeydown={(e) => {
+						if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+						e.preventDefault();
+						summaryOpen = false;
+					}}
+				>
+					{#if publication.image}<CoverImage url={publication.image} variant="cover" />{/if}
+					{#if publication.summary}<p class="title-summary">{publication.summary}</p>{/if}
+					<span class="title-card__fold" aria-hidden="true">▴</span>
+				</div>
+			{:else}
+				<button
+					class="title-card__unfold"
+					onclick={() => (summaryOpen = true)}
+					aria-expanded="false"
+					title="Show the cover and summary"
+					>▾ {[publication.image ? 'cover' : '', publication.summary ? 'summary' : ''].filter(Boolean).join(' · ')}</button
+				>
 			{/if}
 		{/if}
 		{#if highlightText !== null}
@@ -3527,7 +3564,7 @@
 	<HighlightsDrawer
 		highlights={drawerScoped}
 		scope={pageAddr === null ? null : 'this page'}
-		open={drawerOpen}
+		open={drawerOpen && !app.eventModalData}
 		onclose={() => (drawerOpen = false)}
 		onnavigate={scrollToHighlight}
 		mypubkey={app.identityStatus?.pubkey ?? null}
@@ -3542,6 +3579,8 @@
 		canSign={canSignNow}
 		oncomment={commentOnHighlight}
 		onannotate={annotateHighlight}
+		onmenu={(id) => void app.handleViewJson({ event_id: id } as SearchResult)}
+		onprofile={(pk) => app.handleViewProfile(pk)}
 		onrefresh={async () => {
 			const authors = new Set<string>(drawerHighlights.map((h) => h.pubkey));
 			if (authors.size > 0) await refreshAuthors([...authors]);
@@ -3833,15 +3872,55 @@
 		font-family: var(--font-mono);
 		color: var(--base5);
 	}
-	.title-summary {
-		margin: 0;
+	.title-card {
+		cursor: pointer;
+		display: flex;
+		align-items: flex-start;
+		gap: 12px;
 		padding: 4px var(--s-3) 8px;
 		border-bottom: 1px solid var(--panel-border);
+		flex-shrink: 0;
+	}
+	.title-card__fold,
+	.title-card__unfold {
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		color: var(--base5);
+		background: transparent;
+		border: 1px solid transparent;
+		border-radius: var(--r-sm);
+		cursor: pointer;
+	}
+	.title-card__fold {
+		margin-left: auto;
+		padding: 0 6px;
+		flex-shrink: 0;
+	}
+	.title-card:focus-visible {
+		outline: 1px solid var(--base5);
+		outline-offset: -1px;
+	}
+	.title-card__unfold {
+		align-self: stretch;
+		text-align: left;
+		margin: 2px var(--s-3) 4px;
+		/* ~⅓ taller than the 1px-padded chip it was. */
+		padding: 4px 8px;
+		border-color: var(--panel-border);
+	}
+	.title-card:hover .title-card__fold,
+	.title-card__unfold:hover {
+		color: var(--fg);
+		border-color: var(--base5);
+	}
+	.title-summary {
+		flex: 1;
+		min-width: 0;
+		margin: 0;
 		font-size: var(--t-xs);
 		font-style: italic;
 		color: var(--fg-muted, var(--base5));
 		line-height: 1.5;
-		flex-shrink: 0;
 		white-space: pre-wrap;
 	}
 	.content { flex: 1; overflow: auto; min-height: 0; position: relative; }

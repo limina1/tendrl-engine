@@ -1410,6 +1410,38 @@ pub async fn feed_kinds_put_handler(
     Ok(Json(prefs.view()))
 }
 
+/// `GET /api/v1/media/prefs` — the hosts the reader loads images from.
+pub async fn media_prefs_get_handler(
+    State(engine): State<AppState>,
+) -> Result<Json<crate::media_prefs::MediaPrefs>, EngineError> {
+    Ok(Json(crate::media_prefs::MediaPrefs::load(engine.data_dir())))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaPrefsUpdate {
+    /// Hosts (or URLs — their host is taken) to trust for images.
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// `PUT /api/v1/media/prefs` — add / remove image hosts; answers with the list.
+pub async fn media_prefs_put_handler(
+    State(engine): State<AppState>,
+    Json(update): Json<MediaPrefsUpdate>,
+) -> Result<Json<crate::media_prefs::MediaPrefs>, EngineError> {
+    let mut prefs = crate::media_prefs::MediaPrefs::load(engine.data_dir());
+    for h in &update.remove {
+        prefs.remove_host(h);
+    }
+    for h in &update.add {
+        prefs.add_host(h)?;
+    }
+    prefs.save(engine.data_dir())?;
+    Ok(Json(prefs))
+}
+
 /// The feed-row shape of a publication (`PublicationSummary` on the web):
 /// header fields + provenance + the local/contained-in derivations. Shared
 /// by the feed listing and the bookshelf so both render the same row.
@@ -5986,7 +6018,8 @@ pub struct HighlightsAttachedRequest {
 }
 
 /// POST /api/v1/highlights/attached — what hangs off each highlight: its
-/// author's annotation (a kind-30041 anchored to it, the "why", for
+/// author's annotation (`annotation`; every annotation by anyone in
+/// `annotations`, the author's first) (a kind-30041 anchored to it, the "why", for
 /// knowledge-base clients) and the kind-1111 comments on it (social,
 /// threaded engine-side). Keyed by highlight id.
 pub async fn highlights_attached_handler(
@@ -6031,6 +6064,10 @@ pub async fn highlights_attached_handler(
             .and_then(|h| h.get("pubkey").and_then(Value::as_str))
             .unwrap_or("");
         let annotation = crate::discussions::annotation_for(id, author, &events).cloned();
+        let annotations: Vec<Value> = crate::discussions::annotations_for(id, author, &events)
+            .into_iter()
+            .cloned()
+            .collect();
         let comments: Vec<Value> = events
             .iter()
             .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(1111))
@@ -6042,6 +6079,7 @@ pub async fn highlights_attached_handler(
             id.clone(),
             json!({
                 "annotation": annotation,
+                "annotations": annotations,
                 "comments": crate::discussions::build_thread(&comments),
                 "comment_count": count,
             }),

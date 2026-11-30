@@ -20,6 +20,7 @@
 	import { trigger as triggerTip, completeTip } from '$lib/wm/discovery.svelte';
 	import { discovery, rearmDiscovery, rearmFeatureTours, setWalkthroughEnabled } from '$lib/wm/discovery.svelte';
 	import * as api from '$lib/api';
+	import { mediaPrefs } from '$lib/media-prefs.svelte';
 	import { notifications as notifStore } from '$lib/notifications.svelte';
 	// Settings › Notifications: the engine's rule rows; a change PUTs at once
 	// (debounced) and the 🔔 store re-reads the list.
@@ -52,6 +53,27 @@
 				(e) => app.pushToast(`notifications: ${e instanceof Error ? e.message : String(e)}`, 'error')
 			);
 		}, 250);
+	}
+
+	// --- Media: image hosts (engine media.json), read once.
+	$effect(() => {
+		untrack(() => mediaPrefs.ensureLoaded());
+	});
+	async function updateMediaHosts(change: { add?: string[]; remove?: string[] }) {
+		try {
+			await mediaPrefs.update(change);
+		} catch (e) {
+			app.pushToast(api.errorMessage(e, "Couldn't update the image hosts"), 'error');
+		}
+	}
+	async function addMediaHost() {
+		const v = await promptText({
+			title: 'Image host',
+			placeholder: 'nostr.build',
+			hint: 'A host (or any URL on it). Its subdomains are included.',
+			confirmLabel: 'Add'
+		});
+		if (v) await updateMediaHosts({ add: [v] });
 	}
 
 	// --- Narration: the Blossom server set (upload target first, mirrors
@@ -1775,6 +1797,37 @@
 				</p>
 			{/if}
 		{/if}
+		</div>
+	</details>
+
+	<!-- Media: hosts images load from on their own — <data_dir>/media.json,
+	     engine-owned. Loading an image contacts its host, so like relays it is
+	     a trust list; any other host's image waits behind show / always. -->
+	<details class="settings-group">
+		<summary class="settings-group-title">Media</summary>
+		<div class="settings-group-body">
+			<div class="settings-subtitle">Load images automatically from</div>
+			{#each mediaPrefs.hosts as host (host)}
+				<div class="settings-row">
+					<span class="settings-label">{host} <span class="ai-tool-cat">and its subdomains</span></span>
+					<button
+						class="settings-action settings-action--danger"
+						onclick={() => updateMediaHosts({ remove: [host] })}
+						title="Stop loading images from {host} automatically">×</button
+					>
+				</div>
+			{:else}
+				<div class="settings-row"><span class="settings-label">{mediaPrefs.loaded ? 'No hosts — every image asks first.' : 'Loading…'}</span></div>
+			{/each}
+			<div class="settings-row">
+				<button class="settings-action" onclick={addMediaHost}>+ add a host</button>
+			</div>
+			<p class="settings-hint">
+				Images in a section (Markdown <code>![…](…)</code>, Org <code>[[…png]]</code>, AsciiDoc
+				<code>image::…[]</code>, or a bare link to an image file) render inline when their host is
+				on this list. Any other image shows <em>show</em> (load it once) and <em>always show from …</em>
+				(add its host here). Loading an image tells its host you are reading this.
+			</p>
 		</div>
 	</details>
 

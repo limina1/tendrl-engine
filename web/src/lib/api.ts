@@ -2949,6 +2949,8 @@ export function restyleHighlight(req: {
 export interface HighlightAttached {
 	/** The highlighter's own annotation — a kind-30041 parented on the 9802. */
 	annotation: DiscussionEvent | null;
+	/** Every annotation on the 9802 (anyone's), the highlighter's first. */
+	annotations?: DiscussionEvent[];
 	/** Kind-1111 comments rooted at the 9802, threaded engine-side. */
 	comments: import('./discussions/thread').ThreadNode[];
 	comment_count: number;
@@ -4703,3 +4705,15 @@ export function reviewMergeRequest(id: string): Promise<MergeReview> {
 	return fetchJson(`/api/v1/merge-requests/${encodeURIComponent(id)}/diff`);
 }
 
+
+/** Hosts the reader loads images from without asking (`<data_dir>/media.json`). */
+export interface MediaPrefs {
+	image_hosts: string[];
+}
+export function getMediaPrefs(): Promise<MediaPrefs> {
+	return fetchJson('/api/v1/media/prefs');
+}
+/** Add / remove hosts (a URL's host is taken); answers with the list. */
+export function updateMediaPrefs(change: { add?: string[]; remove?: string[] }): Promise<MediaPrefs> {
+	return fetchJson('/api/v1/media/prefs', { method: 'PUT', body: JSON.stringify(change) });
+}

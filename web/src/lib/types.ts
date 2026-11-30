@@ -178,6 +178,8 @@ export type PubLoadEvent =
 			 *  collapsible summary drawer shows the root's. Optional so the
 			 *  parser tolerates older engines that don't emit it. */
 			summary?: string | null;
+			/** The index event's cover (`image` / `thumb` tag). */
+			image?: string | null;
 			is_root: boolean;
 			children: PubChildRef[];
 			/** Provenance from the index event itself — drives the reader

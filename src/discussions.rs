@@ -1491,6 +1491,45 @@ pub fn annotation_for<'a>(highlight_id: &str, author: &str, events: &'a [Value])
         .max_by_key(|e| e.get("created_at").and_then(Value::as_i64).unwrap_or(0))
 }
 
+/// Every annotation of `highlight_id` in `events` — kind-30041s whose parent
+/// `e` (with `k` 9802) is the highlight, by anyone — newest per
+/// `(pubkey, d)` (a revised annotation replaces itself). The highlighter's
+/// own (`author`) comes first, then newest first.
+pub fn annotations_for<'a>(highlight_id: &str, author: &str, events: &'a [Value]) -> Vec<&'a Value> {
+    let want = highlight_id.to_ascii_lowercase();
+    let ts = |e: &Value| e.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+    let mut newest: std::collections::HashMap<(String, String), &'a Value> = std::collections::HashMap::new();
+    for e in events
+        .iter()
+        .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(ANNOTATION_KIND as u64))
+        .filter(|e| first_tag_lower(e, "k").as_deref() == Some("9802"))
+        .filter(|e| first_tag_lower(e, "e").as_deref() == Some(want.as_str()))
+    {
+        let pk = e.get("pubkey").and_then(Value::as_str).unwrap_or("").to_string();
+        // Exact `d` — nanoid d-tags are case-sensitive.
+        let d = e
+            .get("tags")
+            .and_then(Value::as_array)
+            .and_then(|ts| {
+                ts.iter().find_map(|t| {
+                    let t = t.as_array()?;
+                    (t.first()?.as_str()? == "d").then(|| t.get(1)?.as_str().map(str::to_string))?
+                })
+            })
+            .unwrap_or_default();
+        let slot = newest.entry((pk, d)).or_insert(e);
+        if ts(e) > ts(slot) {
+            *slot = e;
+        }
+    }
+    let mut out: Vec<&Value> = newest.into_values().collect();
+    out.sort_by(|a, b| {
+        let mine = |e: &Value| e.get("pubkey").and_then(Value::as_str) == Some(author);
+        mine(b).cmp(&mine(a)).then(ts(b).cmp(&ts(a)))
+    });
+    out
+}
+
 /// Build a kind-5 deletion request (NIP-09) for one event.
 pub fn build_deletion_template(
     event_id: &str,
@@ -1839,6 +1878,26 @@ mod tests {
         assert_eq!(p["cur"], HighlightPlacement { section: Some("30041:p:one".into()), stale: false });
         assert_eq!(p["old"], HighlightPlacement { section: Some("30041:p:one".into()), stale: true });
         assert!(!p["nopin"].stale);
+    }
+
+    #[test]
+    fn annotations_for_lists_everyone_newest_per_d_author_first() {
+        let ann = |id: &str, pk: &str, d: &str, at: i64| {
+            json!({"id": id, "kind": 30041, "pubkey": pk, "created_at": at, "content": id,
+                   "tags": [["d", d], ["e", "HL"], ["k", "9802"]]})
+        };
+        let events = vec![
+            ann("other", "bb", "x", 50),
+            ann("mine-old", "aa", "m", 10),
+            ann("mine-new", "aa", "m", 20),
+            ann("third", "cc", "y", 40),
+            json!({"id": "c", "kind": 1111, "pubkey": "bb", "created_at": 60, "content": "", "tags": [["e", "hl"]]}),
+        ];
+        let got: Vec<&str> = annotations_for("hl", "aa", &events)
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, vec!["mine-new", "other", "third"]);
     }
 
     #[test]
