@@ -582,6 +582,189 @@ fn all_occurrences_u16(hay: &[u16], needle: &[u16]) -> Vec<usize> {
     out
 }
 
+/// Where one kind-9802 sits in a document the reader has open, decided
+/// engine-side (`discussions/list`): the section whose current text it
+/// resolves in, and whether it was made on an older version of that section.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HighlightPlacement {
+    /// The section coordinate it renders in; the section it tags directly
+    /// when the text no longer resolves; `None` for a document-level
+    /// highlight whose text is in no section.
+    pub section: Option<String>,
+    /// Its `e` pin names a version of the tagged document other than the
+    /// newest one stored locally — it was made on an old version.
+    pub stale: bool,
+}
+
+/// Place every kind-9802 in `events` against the requested `addresses`
+/// (document order). `latest` returns the newest local `(event id, content)`
+/// at a coordinate. Highlights on an index (30040) cascade to the first
+/// section whose text resolves them; an index's own republish never makes a
+/// highlight stale (sections are where text lives).
+pub fn place_highlights(
+    events: &[Value],
+    addresses: &[String],
+    mut latest: impl FnMut(&str) -> Option<(String, String)>,
+) -> std::collections::HashMap<String, HighlightPlacement> {
+    use std::collections::HashMap;
+    let is_index = |a: &str| a.starts_with("30040:");
+    let mut cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut get = |a: &str| -> Option<(String, String)> {
+        cache
+            .entry(a.to_string())
+            .or_insert_with(|| latest(a))
+            .clone()
+    };
+    let wanted: HashSet<&str> = addresses.iter().map(String::as_str).collect();
+    let mut out = HashMap::new();
+    for ev in events {
+        let Some(hl) = highlight_from_event(ev) else { continue };
+        let tags: Vec<Vec<String>> = ev
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| t.as_array())
+                    .map(|t| t.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let targets: Vec<&str> = tags
+            .iter()
+            .filter(|t| t.len() >= 2 && (t[0] == "a" || t[0] == "A") && wanted.contains(t[1].as_str()))
+            .map(|t| t[1].as_str())
+            .collect();
+        let pin = tags.iter().find(|t| t.len() >= 2 && t[0] == "e").map(|t| t[1].clone());
+        let direct: Option<&str> = targets.iter().copied().find(|a| !is_index(a));
+        let resolves = |content: &str| !resolve_highlight_spans(content, std::slice::from_ref(&hl)).is_empty();
+
+        let mut stale = false;
+        let mut section = None;
+        if let Some(a) = direct {
+            if let Some((id, content)) = get(a) {
+                stale = pin.as_deref().is_some_and(|p| p != id);
+                if !stale && resolves(&content) {
+                    section = Some(a.to_string());
+                }
+            }
+            // Unresolved here: still navigable to the section it tags.
+            if section.is_none() {
+                section = Some(a.to_string());
+            }
+        } else if !targets.is_empty() {
+            for a in addresses.iter().filter(|a| !is_index(a)) {
+                if let Some((_, content)) = get(a) {
+                    if resolves(&content) {
+                        section = Some(a.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        out.insert(hl.id.clone(), HighlightPlacement { section, stale });
+    }
+    out
+}
+
+/// The text a reader sees, lowercased, with each char mapped back to the
+/// UTF-16 range of the source it came from: nostrdown tokens become their
+/// display label (else the target as written), inline markup markers drop
+/// out, whitespace runs collapse to one space. Used by the last resolution
+/// pass; `with_tokens = false` for a needle (plain visible text already).
+struct Projection {
+    chars: Vec<char>,
+    map: Vec<(usize, usize)>,
+}
+
+/// Inline markers dropped on both sides of the visible-text match. Stripping
+/// them from the needle too keeps the two sides symmetric (a literal `*` in
+/// the highlight still matches).
+fn is_inline_marker(c: char) -> bool {
+    matches!(c, '`' | '*' | '_' | '~' | '=' | '+' | '#' | '>')
+}
+
+fn visible_projection(text: &str, with_tokens: bool) -> Projection {
+    let tokens = if with_tokens {
+        crate::nostrdown::parse_tokens(text)
+    } else {
+        Vec::new()
+    };
+    let mut out = Projection {
+        chars: Vec::new(),
+        map: Vec::new(),
+    };
+    let push = |out: &mut Projection, c: char, range: (usize, usize)| {
+        if c.is_whitespace() {
+            if out.chars.last() == Some(&' ') {
+                if let Some(m) = out.map.last_mut() {
+                    m.1 = range.1;
+                }
+                return;
+            }
+            out.chars.push(' ');
+            out.map.push(range);
+            return;
+        }
+        if is_inline_marker(c) {
+            return;
+        }
+        for lc in c.to_lowercase() {
+            out.chars.push(lc);
+            out.map.push(range);
+        }
+    };
+    let mut u = 0usize;
+    let mut ti = 0usize;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if ti < tokens.len() && u == tokens[ti].start {
+            let tok = &tokens[ti];
+            let label = tok.display.clone().unwrap_or_else(|| tok.raw_target.clone());
+            let range = (tok.start, tok.end);
+            for lc in label.chars() {
+                push(&mut out, lc, range);
+            }
+            // Skip the token's source: `c` plus the rest up to its end.
+            u += c.len_utf16();
+            while u < tok.end {
+                match chars.next() {
+                    Some(n) => u += n.len_utf16(),
+                    None => break,
+                }
+            }
+            ti += 1;
+            continue;
+        }
+        let w = c.len_utf16();
+        push(&mut out, c, (u, u + w));
+        u += w;
+    }
+    out
+}
+
+fn trim_spaces(v: &[char]) -> &[char] {
+    let s = v.iter().position(|&c| c != ' ').unwrap_or(v.len());
+    let e = v.iter().rposition(|&c| c != ' ').map_or(s, |i| i + 1);
+    &v[s..e]
+}
+
+fn all_occurrences(hay: &[char], needle: &[char]) -> Vec<usize> {
+    const CAP: usize = 64;
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..=hay.len() - needle.len() {
+        if &hay[i..i + needle.len()] == needle {
+            out.push(i);
+            if out.len() >= CAP {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Resolve where each highlight sits in `content`, returning spans sorted by
 /// `start` (longer first on a tie). Spans **may overlap**: two readers'
 /// highlights over the same words both render, blended by the web
@@ -686,6 +869,61 @@ pub fn resolve_highlight_spans(content: &str, highlights: &[Highlight]) -> Vec<H
             pubkey: hl.pubkey.clone(),
             highlighter: hl.highlighter.clone(),
         });
+        placed.insert(hl.id.as_str());
+    }
+
+    // Pass 3 — the text as read. A highlight selected in the rendered view
+    // (or quoted by another client) carries the *visible* text: nostrdown
+    // tokens show their display label, and inline markup (`code`, *emphasis*)
+    // shows without its markers. Match against that projection of the source
+    // and map the hit back to source offsets, so such a highlight still lands.
+    let leftover: Vec<&Highlight> = highlights
+        .iter()
+        .filter(|h| !placed.contains(h.id.as_str()))
+        .collect();
+    if !leftover.is_empty() {
+        let hay = visible_projection(content, true);
+        for hl in leftover {
+            let needle: Vec<char> = visible_projection(hl.content.trim(), false)
+                .chars
+                .into_iter()
+                .collect();
+            let needle = trim_spaces(&needle);
+            if needle.is_empty() {
+                continue;
+            }
+            let occurrences = all_occurrences(&hay.chars, needle);
+            if occurrences.is_empty() {
+                continue;
+            }
+            let preferred = if occurrences.len() > 1 {
+                hl.context
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .and_then(|ctx| {
+                        let ctx: Vec<char> = visible_projection(ctx, false).chars;
+                        let ctx = trim_spaces(&ctx);
+                        let at = all_occurrences(&hay.chars, ctx).into_iter().next()?;
+                        occurrences
+                            .iter()
+                            .find(|&&i| i >= at && i + needle.len() <= at + ctx.len())
+                            .copied()
+                    })
+            } else {
+                None
+            };
+            let i = preferred.unwrap_or(occurrences[0]);
+            let start = hay.map[i].0;
+            let end = hay.map[i + needle.len() - 1].1;
+            spans.push(HighlightSpan {
+                start,
+                end,
+                id: hl.id.clone(),
+                pubkey: hl.pubkey.clone(),
+                highlighter: hl.highlighter.clone(),
+            });
+        }
     }
 
     spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)).then_with(|| a.id.cmp(&b.id)));
@@ -1544,6 +1782,63 @@ mod tests {
         let spans = resolve_highlight_spans(content, &[hl_pinned("h1", "the cat", (5, 12))]);
         assert_eq!(spans.len(), 1);
         assert_eq!((spans[0].start, spans[0].end), (0, 7));
+    }
+
+    #[test]
+    fn visible_text_resolves_over_nostrdown_and_markup() {
+        // The highlight quotes the rendered text: the ref shows its label,
+        // the code span shows without backticks.
+        let content = "Intro.\n\nThis format succeeds the event archive {{ref:collection-format|Collection Format}}, `nas/collection/events/archive`, whose document is deprecated.";
+        let quote = "This format succeeds the event archive Collection Format, nas/collection/events/archive, whose document is deprecated.";
+        let spans = resolve_highlight_spans(content, &[hl("h1", quote)]);
+        assert_eq!(spans.len(), 1);
+        let u: Vec<u16> = content.encode_utf16().collect();
+        let got = String::from_utf16_lossy(&u[spans[0].start..spans[0].end]);
+        assert!(got.starts_with("This format succeeds"), "{got}");
+        assert!(got.ends_with("is deprecated."), "{got}");
+    }
+
+    #[test]
+    fn visible_text_collapses_whitespace_and_emphasis() {
+        let content = "a *very*\n  important point here";
+        let spans = resolve_highlight_spans(content, &[hl("h1", "very important point")]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&content[spans[0].start..spans[0].end], "very*\n  important point");
+    }
+
+    #[test]
+    fn visible_text_unmatched_stays_unplaced() {
+        let spans = resolve_highlight_spans("some text", &[hl("h1", "other words")]);
+        assert!(spans.is_empty());
+    }
+
+    fn hl_event(id: &str, content: &str, tags: Value) -> Value {
+        json!({"id": id, "kind": 9802, "pubkey": "aa", "content": content, "tags": tags})
+    }
+
+    #[test]
+    fn placement_cascades_index_highlight_and_flags_old_versions() {
+        let addrs = vec![
+            "30040:p:book".to_string(),
+            "30041:p:one".to_string(),
+            "30041:p:two".to_string(),
+        ];
+        let latest = |a: &str| match a {
+            "30041:p:one" => Some(("v1new".to_string(), "alpha beta".to_string())),
+            "30041:p:two" => Some(("v2".to_string(), "gamma {{ref:x|Delta}} epsilon".to_string())),
+            _ => None,
+        };
+        let events = vec![
+            hl_event("root", "gamma delta", json!([["a", "30040:p:book"]])),
+            hl_event("cur", "alpha", json!([["a", "30041:p:one"], ["e", "v1new"]])),
+            hl_event("old", "alpha", json!([["a", "30041:p:one"], ["e", "v1old"]])),
+            hl_event("nopin", "beta", json!([["a", "30041:p:one"]])),
+        ];
+        let p = place_highlights(&events, &addrs, latest);
+        assert_eq!(p["root"], HighlightPlacement { section: Some("30041:p:two".into()), stale: false });
+        assert_eq!(p["cur"], HighlightPlacement { section: Some("30041:p:one".into()), stale: false });
+        assert_eq!(p["old"], HighlightPlacement { section: Some("30041:p:one".into()), stale: true });
+        assert!(!p["nopin"].stale);
     }
 
     #[test]

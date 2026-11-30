@@ -4691,6 +4691,11 @@ pub struct DiscussionsListResponse {
     /// `threaded` was set on an *event-id* query (no address to group by).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<crate::discussions::ThreadNode>,
+    /// Per kind-9802 id: the section it renders in and whether it was made on
+    /// an old version (`discussions::place_highlights`). Address queries only.
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub highlight_placement:
+        std::collections::HashMap<String, crate::discussions::HighlightPlacement>,
 }
 
 /// A bare 32-byte event id: exactly 64 hex chars.
@@ -4927,6 +4932,7 @@ pub async fn discussions_list_handler(
             refreshed_at: now,
             threads_by_address: std::collections::HashMap::new(),
             threads: vec![],
+            highlight_placement: std::collections::HashMap::new(),
         }));
     }
 
@@ -5264,6 +5270,22 @@ pub async fn discussions_list_handler(
         (std::collections::HashMap::new(), Vec::new())
     };
 
+    let highlight_placement = if addresses.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let ndb = engine.ndb();
+        crate::discussions::place_highlights(&events, &addresses, |coord| {
+            let mut it = coord.splitn(3, ':');
+            let kind = it.next()?.parse::<u64>().ok()?;
+            let (pk, d) = (it.next()?, it.next()?);
+            let ev = crate::query::query_addressable(ndb, kind, pk, d).ok()??;
+            Some((
+                ev.get("id")?.as_str()?.to_string(),
+                ev.get("content")?.as_str().unwrap_or("").to_string(),
+            ))
+        })
+    };
+
     if let Some(op) = op {
         op.complete(events.len());
     }
@@ -5274,6 +5296,7 @@ pub async fn discussions_list_handler(
         refreshed_at: now,
         threads_by_address,
         threads,
+        highlight_placement,
     }))
 }
 
