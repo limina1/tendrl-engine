@@ -506,6 +506,16 @@
 		}
 	}
 
+	function copyContent(): void {
+		if (!event) return;
+		try {
+			navigator.clipboard?.writeText(event.content);
+			app.pushToast('Content copied', 'success');
+		} catch {
+			app.pushToast("Couldn't copy content", 'error');
+		}
+	}
+
 	function short(s: string, n = 12): string {
 		return s.length > n ? `${s.slice(0, n)}…` : s;
 	}
@@ -688,13 +698,24 @@
 				Raw event
 				<button
 					class="dv-raw-copy"
-					title="Copy raw event JSON"
+					title="Copy the whole event as JSON"
 					onclick={(e) => {
 						e.preventDefault();
 						e.stopPropagation();
 						copyRaw();
-					}}>copy</button
+					}}>copy event</button
 				>
+				{#if event.content}
+					<button
+						class="dv-raw-copy"
+						title="Copy the event's content field"
+						onclick={(e) => {
+							e.preventDefault();
+							e.stopPropagation();
+							copyContent();
+						}}>copy content</button
+					>
+				{/if}
 			</summary>
 			<pre class="dv-raw-pre">{JSON.stringify(event, null, 2)}</pre>
 		</details>

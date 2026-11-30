@@ -877,6 +877,19 @@
 		}
 	}
 
+	// A search hit carries a 200-char `preview`, never the content — copy
+	// the stored event's full content instead.
+	async function copyContent(): Promise<void> {
+		if (!('event_id' in event)) return copyText(event.content, 'Content');
+		try {
+			const full = (await api.getEvent(n.id, { policy: 'local_only' })).event as { content?: string } | null;
+			if (full?.content != null) return copyText(full.content, 'Content');
+		} catch {
+			/* fall through */
+		}
+		app.pushToast("Couldn't load the full content to copy", 'error');
+	}
+
 	function shortHex(s: string, head = 8, tail = 6): string {
 		if (s.length <= head + tail + 1) return s;
 		return `${s.slice(0, head)}…${s.slice(-tail)}`;
@@ -1556,26 +1569,28 @@
 					<div class="evm__chips" bind:this={tagsContainer} onkeydown={navTagChips} role="group">
 						{#each tagChips as tag, i (i)}
 							{@const action = tagAction(tag)}
-							{@const clickable = action.kind !== 'none'}
-							{#if clickable}
-								<!-- svelte-ignore a11y_click_events_have_key_events -->
+							{@const value = tag.slice(1).join(' ')}
+							<!-- Clicking a chip copies its value; the chip's own action
+							     (search / open / read / link) sits on the ↗ beside it. -->
+							<span class="evm__chip evm__chip--{tag[0]}">
 								<button
-									class="evm__chip evm__chip--{tag[0]} evm__chip--clickable"
-									onclick={() => onTagClick(tag)}
-									title="{tag[0]}: {tag[1] ?? ''} — {action.kind === 'link' ? `open ${action.url}` : `search ${action.kind === 'search' ? action.query : 'for it'}`}"
+									class="evm__chip-copy"
+									onclick={() => copyText(value, `${tag[0]} tag`)}
+									title="{tag[0]}: {value} — click to copy"
 								>
 									<span class="evm__chip-key">{tag[0]}</span>
 									<span class="evm__chip-val">{chipLabel(tag[0], tag[1] ?? '')}</span>
 								</button>
-							{:else}
-								<span
-									class="evm__chip evm__chip--{tag[0]}"
-									title="{tag[0]}: {tag[1] ?? ''}"
-								>
-									<span class="evm__chip-key">{tag[0]}</span>
-									<span class="evm__chip-val">{chipLabel(tag[0], tag[1] ?? '')}</span>
-								</span>
-							{/if}
+								{#if action.kind !== 'none'}
+									<button
+										class="evm__chip-go"
+										onclick={() => onTagClick(tag)}
+										aria-label={action.kind === 'link' ? 'Open link' : action.kind === 'search' ? 'Search for it' : 'Open'}
+										title={action.kind === 'link' ? `open ${action.url}` : action.kind === 'search' ? `search ${action.query}` : 'open it'}
+										>↗</button
+									>
+								{/if}
+							</span>
 						{/each}
 					</div>
 				{/if}
@@ -1621,9 +1636,16 @@
 				</button>
 				<button
 					class="evm__raw-copy"
-					title="Copy raw event JSON"
-					onclick={() => copyText(JSON.stringify(event, null, 2), 'Raw JSON')}
-				>copy</button>
+					title="Copy the whole event as JSON"
+					onclick={() => copyText(JSON.stringify(event, null, 2), 'Event JSON')}
+				>copy event</button>
+				{#if n.content}
+					<button
+						class="evm__raw-copy"
+						title="Copy the event's content field"
+						onclick={copyContent}
+					>copy content</button>
+				{/if}
 			</div>
 			{#if rawOpen}
 				<pre class="evm__raw">{JSON.stringify(event, null, 2)}</pre>
@@ -2096,12 +2118,29 @@
 		font-size: var(--t-3xs);
 		max-width: 100%;
 	}
-	.evm__chip--clickable {
+	.evm__chip-copy,
+	.evm__chip-go {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 0;
+		padding: 0;
+		font: inherit;
+		color: inherit;
+		background: none;
+		border: none;
 		cursor: pointer;
 	}
-	.evm__chip--clickable:hover {
-		background: color-mix(in srgb, var(--id-yours) 18%, var(--border));
+	.evm__chip:has(.evm__chip-copy:hover) {
 		border-color: var(--id-yours);
+	}
+	.evm__chip-go {
+		padding-left: 4px;
+		border-left: 1px solid color-mix(in srgb, var(--fg-muted) 40%, transparent);
+		color: var(--fg-muted);
+	}
+	.evm__chip-go:hover {
+		color: var(--id-yours);
 	}
 	.evm__chip-key {
 		color: var(--fg-muted);
