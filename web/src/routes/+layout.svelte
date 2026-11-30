@@ -4,6 +4,8 @@
 	import '../app.css';
 	import { untrack } from 'svelte';
 	import { createAppState } from '$lib/state.svelte';
+	// Side effect: fetch the image-host list at app start (media-prefs).
+	import '$lib/media-prefs.svelte';
 	import EventViewModal from '$lib/components/EventViewModal.svelte';
 	import EventsJsonModal from '$lib/components/EventsJsonModal.svelte';
 	import ComparePublishModal from '$lib/components/ComparePublishModal.svelte';
