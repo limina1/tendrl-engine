@@ -3324,15 +3324,28 @@
 			     summary, folded to one chip with ▴ (the tools sheet's
 			     `summary` toggle drives the same state). -->
 			{#if summaryOpen}
-				<div class="title-card">
+				<!-- The whole card folds on click (not when the click ends a text
+				     selection; the cover's show / always stop their own clicks). -->
+				<div
+					class="title-card"
+					role="button"
+					tabindex="0"
+					aria-expanded="true"
+					title="Fold the cover and summary"
+					onclick={() => {
+						const sel = window.getSelection();
+						if (sel && !sel.isCollapsed) return;
+						summaryOpen = false;
+					}}
+					onkeydown={(e) => {
+						if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+						e.preventDefault();
+						summaryOpen = false;
+					}}
+				>
 					{#if publication.image}<CoverImage url={publication.image} variant="cover" />{/if}
 					{#if publication.summary}<p class="title-summary">{publication.summary}</p>{/if}
-					<button
-						class="title-card__fold"
-						onclick={() => (summaryOpen = false)}
-						aria-expanded="true"
-						title="Fold the cover and summary">▴</button
-					>
+					<span class="title-card__fold" aria-hidden="true">▴</span>
 				</div>
 			{:else}
 				<button
@@ -3860,6 +3873,7 @@
 		color: var(--base5);
 	}
 	.title-card {
+		cursor: pointer;
 		display: flex;
 		align-items: flex-start;
 		gap: 12px;
@@ -3882,13 +3896,18 @@
 		padding: 0 6px;
 		flex-shrink: 0;
 	}
+	.title-card:focus-visible {
+		outline: 1px solid var(--base5);
+		outline-offset: -1px;
+	}
 	.title-card__unfold {
-		align-self: flex-start;
+		align-self: stretch;
+		text-align: left;
 		margin: 2px var(--s-3) 4px;
 		padding: 1px 6px;
 		border-color: var(--panel-border);
 	}
-	.title-card__fold:hover,
+	.title-card:hover .title-card__fold,
 	.title-card__unfold:hover {
 		color: var(--fg);
 		border-color: var(--base5);
