@@ -105,6 +105,20 @@
 	function spawnEventReader(eventId: string, label: string | null, kind?: number) {
 		try {
 			const store = getActiveStore();
+			// A highlight or comment opens its own view — the quote with its
+			// annotations and comment thread underneath — not a bare card.
+			if (kind === 9802 || kind === 1111) {
+				store.openBuffer({
+					className: 'work',
+					buffer: {
+						id: `discussion:${eventId}`,
+						kind: 'discussion-view',
+						label: kind === 9802 ? 'highlight' : 'comment',
+						kicker: label ?? eventId.slice(0, 8) + '…'
+					}
+				});
+				return;
+			}
 			// The buffer label names what the reader will show: a 30041 is a
 			// section; a kind-1 note / 1111 comment / anything else opened by
 			// id renders as a NoteView card and wears its kind name instead.

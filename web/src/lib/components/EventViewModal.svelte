@@ -210,7 +210,11 @@
 					? 'Read article'
 					: n.kind === 30818
 						? 'Read wiki page'
-						: 'Read event'
+						: n.kind === 9802
+							? 'Read highlight'
+							: n.kind === 1111
+								? 'Read comment'
+								: 'Read event'
 	);
 	let containingIndexes: { id: string; pubkey: string; d_tag: string; title: string }[] = $state([]);
 
