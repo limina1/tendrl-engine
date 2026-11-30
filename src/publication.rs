@@ -1027,6 +1027,10 @@ pub enum PubLoadEvent {
         /// the root's summary in its collapsible summary drawer.
         #[serde(default)]
         summary: Option<String>,
+        /// The index event's cover (`image`, else `thumb`) — the reader's
+        /// title card shows the root's.
+        #[serde(default)]
+        image: Option<String>,
         is_root: bool,
         children: Vec<PubChildRef>,
         /// Relays this index event has been seen on. Empty = local-only.
@@ -1970,6 +1974,7 @@ impl<'a> PublicationEngine<'a> {
                     depth,
                     title: pub_.title.clone(),
                     summary: pub_.summary.clone(),
+                    image: pub_.image.clone(),
                     is_root,
                     children,
                     relays: pub_.relays.clone(),

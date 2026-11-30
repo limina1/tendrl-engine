@@ -109,11 +109,20 @@
 			}
 		];
 	});
+	// Links a base found (lib/layers/links): their runs render as anchors,
+	// an image shows after its last run (host-gated, see media-prefs).
+	const links = $derived(styles.length ? linkTargets(content, styles) : []);
+	const imageAt = $derived(new Map(links.filter((l) => l.image).map((l) => [l.end, l])));
+	// Rendered view: an image stands in for its markup (`![alt](url)`, a bare
+	// image URL, …) — the source run is hidden, never removed (offsets hold).
+	const imageSourceHidden = $derived(
+		links.filter((l) => l.image).map((l) => ({ start: l.start, end: l.end, cls: 'hide' }))
+	);
 	const segmentsFlat = $derived(
 		applyStyles(
 			buildSegments(content, liveSpans, refs, tokens, focusedHighlightId),
 			layers.hideMarkers && styles.length
-				? [...styles, ...hiddenMarkerSpans(content, styles), ...readerHiddenSpans(styles)]
+				? [...styles, ...hiddenMarkerSpans(content, styles), ...readerHiddenSpans(styles), ...imageSourceHidden]
 				: styles
 		)
 	);
@@ -136,10 +145,6 @@
 			: layoutSegments(segmentsFlat, [])
 	);
 
-	// Links a base found (lib/layers/links): their runs render as anchors,
-	// an image shows after its last run (host-gated, see media-prefs).
-	const links = $derived(styles.length ? linkTargets(content, styles) : []);
-	const imageAt = $derived(new Map(links.filter((l) => l.image).map((l) => [l.end, l])));
 	$effect(() => {
 		if (imageAt.size) untrack(() => mediaPrefs.ensureLoaded());
 	});
