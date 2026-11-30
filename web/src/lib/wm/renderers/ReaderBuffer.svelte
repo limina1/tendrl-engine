@@ -3904,7 +3904,8 @@
 		align-self: stretch;
 		text-align: left;
 		margin: 2px var(--s-3) 4px;
-		padding: 1px 6px;
+		/* ~⅓ taller than the 1px-padded chip it was. */
+		padding: 4px 8px;
 		border-color: var(--panel-border);
 	}
 	.title-card:hover .title-card__fold,
