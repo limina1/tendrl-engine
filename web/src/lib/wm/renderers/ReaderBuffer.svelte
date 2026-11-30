@@ -20,7 +20,7 @@
 	import FocusGraph, { type GraphNode } from '$lib/components/FocusGraph.svelte';
 	import SectionCard from '$lib/components/SectionCard.svelte';
 	import NoteView from '$lib/components/NoteView.svelte';
-	import type { NostrEvent } from '$lib/types';
+	import type { NostrEvent, SearchResult } from '$lib/types';
 	import ProfileName from '$lib/components/ProfileName.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
 	import { getActiveStore, type NavAction } from '../buffer-store.svelte';
@@ -3527,7 +3527,7 @@
 	<HighlightsDrawer
 		highlights={drawerScoped}
 		scope={pageAddr === null ? null : 'this page'}
-		open={drawerOpen}
+		open={drawerOpen && !app.eventModalData}
 		onclose={() => (drawerOpen = false)}
 		onnavigate={scrollToHighlight}
 		mypubkey={app.identityStatus?.pubkey ?? null}
@@ -3542,6 +3542,8 @@
 		canSign={canSignNow}
 		oncomment={commentOnHighlight}
 		onannotate={annotateHighlight}
+		onmenu={(id) => void app.handleViewJson({ event_id: id } as SearchResult)}
+		onprofile={(pk) => app.handleViewProfile(pk)}
 		onrefresh={async () => {
 			const authors = new Set<string>(drawerHighlights.map((h) => h.pubkey));
 			if (authors.size > 0) await refreshAuthors([...authors]);
