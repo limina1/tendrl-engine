@@ -18,7 +18,7 @@
 # commit the pair into docs/icon-generation/, run this script, commit the icons.
 set -euo pipefail
 
-SVG=${1:?usage: $0 <design>.svg  (an export from docs/icon-generation/phototropic-decay.html)}
+SVG=${1:?usage: $0 <design>.svg | <picture>.png}
 [ -f "$SVG" ] || { echo "error: $SVG not found" >&2; exit 1; }
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,6 +26,39 @@ TAURI_DIR=$ROOT/mobile/src-tauri
 RES=$TAURI_DIR/gen/android/app/src/main/res
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+
+TAURI_BIN=$(command -v cargo-tauri || echo "$HOME/.cargo/bin/cargo-tauri")
+[ -x "$TAURI_BIN" ] || { echo "error: cargo-tauri not found (cargo install tauri-cli)" >&2; exit 1; }
+
+# A square picture (PNG/JPEG) instead of a lab SVG: it is already raster,
+# and it is full-bleed — so the adaptive foreground fills the whole canvas
+# (the launcher mask crops to the centre) instead of shrinking into the
+# safe zone, which would show the picture's hard square edges. Background =
+# the picture's mean corner colour unless BG=#rrggbb is given. Needs PIL.
+case "${SVG,,}" in
+  *.png|*.jpg|*.jpeg|*.webp)
+    BG=${BG:-$(python3 -c "
+from PIL import Image; im=Image.open('$SVG').convert('RGB'); w,h=im.size
+px=[im.getpixel(p) for p in ((0,0),(w-1,0),(0,h-1),(w-1,h-1))]
+print('#%02x%02x%02x' % tuple(sum(c[i] for c in px)//4 for i in range(3)))")}
+    python3 -c "
+from PIL import Image; im=Image.open('$SVG').convert('RGBA'); w,h=im.size; s=min(w,h)
+im=im.crop(((w-s)//2,(h-s)//2,(w-s)//2+s,(h-s)//2+s)).resize((1024,1024),Image.LANCZOS)
+im.save('$TAURI_DIR/icons/source.png')"
+    (cd "$TAURI_DIR" && "$TAURI_BIN" tauri icon icons/source.png)
+    sed -i "s|<color name=\"ic_launcher_background\">[^<]*</color>|<color name=\"ic_launcher_background\">$BG</color>|" \
+      "$RES/values/ic_launcher_background.xml"
+    python3 -c "
+from PIL import Image
+src=Image.open('$TAURI_DIR/icons/source.png').convert('RGBA')
+for d,S in (('mdpi',108),('hdpi',162),('xhdpi',216),('xxhdpi',324),('xxxhdpi',432)):
+    src.resize((S,S),Image.LANCZOS).save('$RES/mipmap-%s/ic_launcher_foreground.png' % d)"
+    echo
+    echo "Icon set regenerated from $(basename "$SVG") (full-bleed, adaptive bg $BG)."
+    echo "Review: git status mobile/src-tauri && commit."
+    exit 0
+    ;;
+esac
 
 BROWSER=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
 [ -n "$BROWSER" ] || { echo "error: need chromium/chrome for SVG rasterization" >&2; exit 1; }
