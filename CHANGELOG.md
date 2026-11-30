@@ -1,3 +1,18 @@
+## v0.24.0 — 2026-11-30
+
+- chore(icon): app icon = glowing green tendrils (full-bleed PNG input for make-android-icon.sh)
+- perf(media): images render from the cached host list, never wait on the engine
+- style(reader): folded title bar ~1/3 taller
+- feat(reader): the whole title card folds on click; the folded row unfolds across its width
+- feat(reader): cover images on feed rows + a foldable title card; images replace their markup
+- feat(reader): links open, images render from trusted hosts
+- chore(event menu): copy event / copy content; tag chips copy on click
+- fix(menu): Read on a highlight/comment opens its discussion view
+- feat(highlight view): annotations + comments as sections; annotations take comments and highlights
+- feat(reader): highlights drawer — author name opens the profile, per-highlight event menu
+- docs(zettel): decision — highlight placement and old-version hiding
+- fix(reader): highlights over markup resolve, scroll stays scroll, per-author + old-version filters
+
 ## v0.23.2 — 2026-11-23
 
 - feat(kb): documents open as a publication; × deletes them
