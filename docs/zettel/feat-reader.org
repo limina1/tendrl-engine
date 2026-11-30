@@ -140,6 +140,14 @@ never happen in the browser.
   follows the view: on a page it lists that page's highlights only
   (=· this page=).
 
+** Highlight placement (2026-11-30, =fix/reader-highlights=)
+- Highlights quoted from rendered text (across nostrdown labels or inline
+  markup) now resolve; the engine places each one (section + old-version
+  flag) and the drawer reads that. Old-version highlights hide by default
+  behind a toggle; the author swatch hides/shows an author; a drawer
+  click in scroll view stays in scroll view
+  ([[file:decision-highlight-placement.org][decision]]).
+
 ** AsciiDoc books: footnotes, cross-references, anchors (2026-11-20, =feat/epub-import=)
 - =footnote:[…]= renders as a superscript number per section (named reuse
   keeps the first number) with a popover; the macro stays in the DOM,
