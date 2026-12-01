@@ -16,6 +16,7 @@
 		ALPHA_MAX
 	} from '$lib/discussions/highlight-display.svelte';
 	import ColorPicker from './ColorPicker.svelte';
+	import { shellKeys } from '$lib/wm/reader-actions';
 
 	export interface DrawerHighlight {
 		/** kind-9802 event id */
@@ -47,6 +48,8 @@
 		labelFilter = $bindable(null),
 		hiddenAuthors = $bindable(new Set<string>()),
 		showOld = $bindable(false),
+		expanded = $bindable(new Set<string>()),
+		cursor = $bindable(null),
 		onrestyle = null,
 		onadopt = null,
 		ondelete = null,
@@ -79,6 +82,12 @@
 		hiddenAuthors?: Set<string>;
 		/** Show highlights made on an old version of their section. */
 		showOld?: boolean;
+		/** Authors whose entries are listed open. Bindable so the reader can
+		 *  keep it across remounts. */
+		expanded?: Set<string>;
+		/** Where the keyboard cursor last sat — a highlight id or an author
+		 *  pubkey; `focusList` returns to it. */
+		cursor?: string | null;
 		/** Republish one of yours with a new style (`null` = plain). */
 		onrestyle?: ((id: string, highlighter: Highlighter | null) => Promise<void>) | null;
 		/** Someone else's style → the next capture starts with it. */
@@ -292,13 +301,121 @@
 			.sort((a, b) => b.highlights.length - a.highlights.length);
 	});
 
-	// Multi-author expansion. Keeping it a Set lets the user keep two
-	// authors open at once to compare highlights side by side.
-	let expanded = $state<Set<string>>(new Set());
+	// Multi-author expansion (the `expanded` prop). Keeping it a Set lets the
+	// user keep two authors open at once to compare highlights side by side.
 	function toggle(pubkey: string) {
-		if (expanded.has(pubkey)) expanded.delete(pubkey);
-		else expanded.add(pubkey);
-		expanded = new Set(expanded);
+		const next = new Set(expanded);
+		if (next.has(pubkey)) next.delete(pubkey);
+		else next.add(pubkey);
+		expanded = next;
+	}
+
+	// ── Keyboard ────────────────────────────────────────────────────────
+	// Rows = author heads (their count ▸ button) and the entries under open
+	// authors, in list order. ↑↓ / j k move, Enter = the row's click (an
+	// author opens / closes, an entry scrolls the reader to it), → / l
+	// opens an author or steps into it, ← / h steps out or closes, p =
+	// profile, v = show / hide the author in the text, m = event menu.
+	// Handled keys stop here, so the shell's normal-mode keys don't also
+	// move the reader underneath.
+	const ROW = '.hl-author-row, .hl-entry';
+	function rows(): HTMLElement[] {
+		return listEl ? [...listEl.querySelectorAll<HTMLElement>(ROW)] : [];
+	}
+	function rowKey(el: HTMLElement): string | null {
+		return el.closest<HTMLElement>('[data-hl-id]')?.dataset.hlId ?? el.closest<HTMLElement>('[data-pk]')?.dataset.pk ?? null;
+	}
+	function focusRow(el: HTMLElement | undefined) {
+		if (!el) return;
+		el.focus({ preventScroll: true });
+		const list = listEl;
+		if (!list) return;
+		const top = el.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+		if (top < list.scrollTop) list.scrollTop = top - 4;
+		else if (top + el.offsetHeight > list.scrollTop + list.clientHeight)
+			list.scrollTop = top + el.offsetHeight - list.clientHeight + 4;
+	}
+	/** Put the keyboard in the list — on the remembered row when it is still
+	 *  there (its author expanded again if needed), else the first author. */
+	export function focusList() {
+		const find = () => {
+			if (!cursor || !listEl) return undefined;
+			const c = CSS.escape(cursor);
+			return (
+				listEl.querySelector<HTMLElement>(`[data-hl-id="${c}"] .hl-entry`) ??
+				listEl.querySelector<HTMLElement>(`[data-pk="${c}"] .hl-author-row`) ??
+				undefined
+			);
+		};
+		const h = cursor ? highlights.find((x) => x.id === cursor) : undefined;
+		if (h && !expanded.has(h.pubkey)) {
+			expanded = new Set([...expanded, h.pubkey]);
+			requestAnimationFrame(() => focusRow(find() ?? rows()[0]));
+			return;
+		}
+		focusRow(find() ?? rows()[0]);
+	}
+	export function hasFocus(): boolean {
+		return !!listEl && listEl.contains(document.activeElement);
+	}
+	function onListFocusIn(e: FocusEvent) {
+		const t = e.target as HTMLElement;
+		if (t.matches(ROW)) cursor = rowKey(t);
+	}
+	function onListKeydown(e: KeyboardEvent) {
+		if (e.ctrlKey || e.metaKey || e.altKey || shellKeys.leaderPending) return;
+		const t = e.target as HTMLElement;
+		if (!t.matches(ROW)) return; // typing in a panel / form
+		const all = rows();
+		const i = all.indexOf(t);
+		const pk = t.closest<HTMLElement>('[data-pk]')?.dataset.pk ?? null;
+		const isAuthor = t.classList.contains('hl-author-row');
+		const entryId = t.closest<HTMLElement>('[data-hl-id]')?.dataset.hlId ?? null;
+		const authorRow = () => t.closest<HTMLElement>('[data-pk]')?.querySelector<HTMLElement>('.hl-author-row') ?? undefined;
+		let handled = true;
+		switch (e.key) {
+			case 'ArrowDown':
+			case 'j':
+				focusRow(all[Math.min(all.length - 1, i + 1)]);
+				break;
+			case 'ArrowUp':
+			case 'k':
+				focusRow(all[Math.max(0, i - 1)]);
+				break;
+			case 'Home':
+				focusRow(all[0]);
+				break;
+			case 'End':
+				focusRow(all[all.length - 1]);
+				break;
+			case 'ArrowRight':
+			case 'l':
+				if (isAuthor && pk) {
+					if (!expanded.has(pk)) toggle(pk);
+					else focusRow(all[i + 1]);
+				}
+				break;
+			case 'ArrowLeft':
+			case 'h':
+				if (!isAuthor) focusRow(authorRow());
+				else if (pk && expanded.has(pk)) toggle(pk);
+				break;
+			case 'p':
+				if (pk && onprofile) onprofile(pk);
+				break;
+			case 'v':
+				if (pk) toggleAuthor(pk);
+				break;
+			case 'm':
+				if (entryId && onmenu) onmenu(entryId);
+				break;
+			default:
+				handled = false;
+		}
+		if (handled) {
+			e.preventDefault();
+			e.stopPropagation();
+		}
 	}
 
 	function short(s: string, n: number): string {
@@ -312,7 +429,11 @@
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || !open) return;
 		if (selected) selected = null;
-		else onclose();
+		else {
+			// Don't leave the keyboard on a row that slid off-screen.
+			if (hasFocus()) (document.activeElement as HTMLElement | null)?.blur();
+			onclose();
+		}
 	}
 </script>
 
@@ -386,11 +507,13 @@
 			</div>
 		{/if}
 	</div>
-	<ul class="hl-authors" bind:this={listEl}>
+	<p class="hl-keys" aria-hidden="true">↑↓ ⏎ ←→ · p profile · v hide · m menu · esc</p>
+	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+	<ul class="hl-authors" bind:this={listEl} onkeydown={onListKeydown} onfocusin={onListFocusIn}>
 		{#each groups as group (group.pubkey)}
 			{@const isOpen = expanded.has(group.pubkey)}
 			{@const hidden = hiddenAuthors.has(group.pubkey)}
-			<li class="hl-author" class:hidden>
+			<li class="hl-author" class:hidden data-pk={group.pubkey}>
 				<div class="hl-author-head">
 				<button
 					class="hl-swatch-btn"
@@ -959,6 +1082,30 @@
 	.hl-author-head {
 		display: flex;
 		align-items: center;
+	}
+	/* Keyboard cursor: the whole author line / entry lights up, not just
+	   the count button that holds focus. */
+	.hl-author-head:has(.hl-author-row:focus-visible),
+	.hl-entry:focus-visible {
+		outline: 1px solid var(--accent, var(--fg));
+		outline-offset: -1px;
+		background: var(--bg-surface);
+	}
+	.hl-author-row:focus-visible {
+		outline: none;
+	}
+	/* The key hints show only while the keyboard is in the list. */
+	.hl-keys {
+		display: none;
+		margin: 0;
+		padding: 2px 10px;
+		font-family: var(--font-mono);
+		font-size: calc(var(--t-xs) - 1px);
+		color: var(--base5);
+		border-bottom: 1px solid var(--panel-border);
+	}
+	.hl-drawer:has(.hl-authors:focus-within) .hl-keys {
+		display: block;
 	}
 	.hl-author-head .hl-author-row {
 		flex: 1;

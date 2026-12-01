@@ -63,6 +63,7 @@
 	import * as nar from '$lib/narration.svelte';
 	import * as history from '$lib/history.svelte';
 	import CoverImage from '$lib/components/CoverImage.svelte';
+	import { readerActions } from '$lib/wm/reader-actions';
 	import HighlightsDrawer, {
 		type DrawerHighlight
 	} from '$lib/components/HighlightsDrawer.svelte';
@@ -114,6 +115,17 @@
 		 *  the scroll view's own container — whichever one actually scrolls in
 		 *  the current layout). Tracked live: a torn-down element reads 0. */
 		scroll: { content: number; continuous: number };
+		/** The highlights drawer: open, its filters, which authors are
+		 *  expanded and where the keyboard cursor was — so moving to another
+		 *  window (which unmounts this renderer) and back loses nothing. */
+		hl?: {
+			open: boolean;
+			labelFilter: string | null;
+			hidden: string[];
+			showOld: boolean;
+			expanded: string[];
+			cursor: string | null;
+		};
 	};
 	// Plain object, not $state — nothing renders from it; it is written on
 	// every scroll event and read once, in the teardown below.
@@ -143,7 +155,15 @@
 			insertionsScope,
 			toolsSecs: { ...toolsSecs },
 			layerPick,
-			scroll: { ...scrollTops }
+			scroll: { ...scrollTops },
+			hl: {
+				open: drawerOpen,
+				labelFilter: hlLabelFilter,
+				hidden: [...hlHiddenAuthors],
+				showOld: hlShowOld,
+				expanded: [...hlExpanded],
+				cursor: hlCursor
+			}
 		} satisfies ReaderViewState);
 	}
 	$effect(() => {
@@ -613,15 +633,21 @@
 	// Highlighters (docs/highlighters-contract.org): the drawer's label filter
 	// also filters what the reader paints; a mark clicked in the text opens
 	// the drawer on it (`focusHighlight`, imperative).
-	let hlLabelFilter = $state<string | null>(null);
+	let hlLabelFilter = $state<string | null>(savedView?.hl?.labelFilter ?? null);
 	// Per-author visibility (the drawer's swatches) and whether highlights
 	// made on an old version of their section show at all (default: no).
-	let hlHiddenAuthors = $state<Set<string>>(new Set());
-	let hlShowOld = $state(false);
+	let hlHiddenAuthors = $state<Set<string>>(new Set(savedView?.hl?.hidden ?? []));
+	let hlShowOld = $state(savedView?.hl?.showOld ?? false);
+	// The drawer's expanded authors + keyboard cursor (a highlight id or an
+	// author pubkey) — held here so they outlive the drawer's own mount.
+	let hlExpanded = $state<Set<string>>(new Set(savedView?.hl?.expanded ?? []));
+	let hlCursor = $state<string | null>(savedView?.hl?.cursor ?? null);
 	// Engine placement per highlight id: the section it renders in + whether
 	// it was made on an old version (discussions/list `highlight_placement`).
 	let hlPlacement = $state<Record<string, api.HighlightPlacement>>({});
-	let drawerRef = $state<{ focusHighlight: (id: string) => void } | undefined>();
+	let drawerRef = $state<
+		{ focusHighlight: (id: string) => void; focusList: () => void; hasFocus: () => boolean } | undefined
+	>();
 	function passesLabelFilter(ev: { id: string; pubkey: string; tags: string[][] }): boolean {
 		if (hlHiddenAuthors.has(ev.pubkey)) return false;
 		if (!hlShowOld && hlPlacement[ev.id]?.stale) return false;
@@ -1046,7 +1072,23 @@
 	// to the section addr whose content actually contains its text —
 	// that's what makes click-to-scroll work for publication-level
 	// highlights that don't carry a section addr themselves.
-	let drawerOpen = $state(false);
+	let drawerOpen = $state(savedView?.hl?.open ?? false);
+	// SPC t h (readerActions): open the drawer with the keyboard in it; from
+	// inside the drawer the same chord closes it and hands focus back.
+	function toggleHighlightsFromKeys() {
+		if (drawerOpen && drawerRef?.hasFocus()) {
+			drawerOpen = false;
+			(document.activeElement as HTMLElement | null)?.blur();
+			return;
+		}
+		drawerOpen = true;
+		requestAnimationFrame(() => drawerRef?.focusList());
+	}
+	$effect(() => {
+		const id = buffer.id;
+		readerActions.set(id, { toggleHighlights: toggleHighlightsFromKeys });
+		return () => readerActions.delete(id);
+	});
 	// Recordings drawer (kind-32176 narrations bound to this tree).
 	let narrationOpen = $state(false);
 	// The player's controls sit right above the pager (or the top of the
@@ -3572,6 +3614,8 @@
 		bind:labelFilter={hlLabelFilter}
 		bind:hiddenAuthors={hlHiddenAuthors}
 		bind:showOld={hlShowOld}
+		bind:expanded={hlExpanded}
+		bind:cursor={hlCursor}
 		onrestyle={canSignNow ? restyleHighlight : null}
 		onadopt={adoptHighlighter}
 		ondelete={canSignNow ? deleteHighlight : null}

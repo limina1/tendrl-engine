@@ -59,6 +59,18 @@ never happen in the browser.
   renders the =<mark>= around them, so a =[[wikilink]]= under a highlight
   stays a live link. Refs/tokens are atoms: a highlight starting inside
   one starts after it, one ending inside one extends to its end.
+- The highlights drawer is keyboard-driven (2026-12-01): =SPC t h=
+  (M-x =tendrl-highlights-drawer=) opens it with focus in the list, and
+  the same chord from inside closes it. In the list, ↑↓ / j k move
+  between author rows and entries, Enter is the row's click (an author
+  opens or closes, an entry scrolls to its highlight), → ← / l h open,
+  step into, step out of and close an author, =p= opens the profile,
+  =v= shows or hides the author in the text, and =m= opens the event menu.
+  The drawer's open flag, filters (label, hidden authors, old versions),
+  expanded authors and keyboard cursor are parked with the reading place,
+  so another window and back — or close and reopen — returns to the same
+  row. Single-letter keys step aside while a leader chord is pending
+  (=shellKeys.leaderPending=).
 - The reading place persists (2026-09-15, ngit issue "remember reading
   state of publication / reader view"): mode, section, load depth, the
   refocus breadcrumbs, the toc-drawer and scroll-view expansion sets and
