@@ -374,6 +374,12 @@
 		const authorRow = () => t.closest<HTMLElement>('[data-pk]')?.querySelector<HTMLElement>('.hl-author-row') ?? undefined;
 		let handled = true;
 		switch (e.key) {
+			// Enter is the row's click — done here: the shell's normal-mode
+			// Enter preventDefaults on the window, which cancels a button's
+			// own activation.
+			case 'Enter':
+				t.click();
+				break;
 			case 'ArrowDown':
 			case 'j':
 				focusRow(all[Math.min(all.length - 1, i + 1)]);
