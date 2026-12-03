@@ -39,8 +39,11 @@
 				const sel: Record<string, boolean> = {};
 				for (const r of p.rows) sel[r.id] = !r.deleted;
 				picked = sel;
+				// More than one event: every relay starts unticked — a bulk send
+				// goes only where the user ticks, never to the whole publish set.
+				const many = p.rows.length > 1;
 				const on: Record<string, boolean> = {};
-				for (const r of p.relays) on[r.url] = r.publish || r.broadcast;
+				for (const r of p.relays) on[r.url] = !many && (r.publish || r.broadcast);
 				relayOn = on;
 			})
 			.catch((e) => {
