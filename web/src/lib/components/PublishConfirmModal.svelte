@@ -194,8 +194,8 @@
 		{#if intent.bulk}
 			<div class="rf-bulk" role="alert">
 				<strong class="rf-bulk-ask">Are you sure</strong> you want to {verb}
-				<strong>{eventCount} event{plural(eventCount)}</strong> to
-				<strong>{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+				<strong class="rf-bulk-events">{eventCount} event{plural(eventCount)}</strong> to
+				<strong class="rf-bulk-to">{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
 				<div class="rf-bulk-relays">
 					{selectedRelays.map((u) => u.replace(/^wss?:\/\//, '')).join(' · ') || 'no relay selected'}
 				</div>
@@ -427,14 +427,21 @@
 		border-radius: var(--r-sm, 3px);
 		font-size: 1.1em;
 	}
-	/* "ARE YOU SURE" and the counts share one type: red, bold, larger. */
+	/* One type for the question's three parts, one colour each:
+	   red "ARE YOU SURE", orange event count, green relay count. */
 	.rf-bulk strong {
-		color: var(--red);
 		font-weight: 700;
 		font-size: 1.25em;
 	}
 	.rf-bulk-ask {
+		color: var(--red);
 		text-transform: uppercase;
+	}
+	.rf-bulk-events {
+		color: var(--orange);
+	}
+	.rf-bulk-to {
+		color: var(--green);
 	}
 	.rf-bulk-relays {
 		margin-top: 4px;
