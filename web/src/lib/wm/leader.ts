@@ -43,6 +43,8 @@ export type LeaderContext = {
 	/** Focus the chat: expands the chat rail into a window on desktop,
 	 *  switches to the chat panel on mobile. */
 	openChat: () => void;
+	/** The focused reader's highlights drawer, keyboard in it (toggle). */
+	toggleHighlights: () => void;
 };
 
 export function buildLeaderRoot(ctx: LeaderContext): SubPrefix {
@@ -120,7 +122,8 @@ export function buildLeaderRoot(ctx: LeaderContext): SubPrefix {
 				type: 'prefix',
 				desc: 'toggle',
 				children: {
-					n: { type: 'leaf', desc: 'network mode', commandId: 'tendrl-toggle-network-mode', category: 'Configuration', kind: 'engine', run: () => ctx.toggleNetworkMode() }
+					n: { type: 'leaf', desc: 'network mode', commandId: 'tendrl-toggle-network-mode', category: 'Configuration', kind: 'engine', run: () => ctx.toggleNetworkMode() },
+					h: { type: 'leaf', desc: 'highlights drawer', commandId: 'tendrl-highlights-drawer', category: 'View', kind: 'client', run: () => ctx.toggleHighlights() }
 				}
 			},
 			s: {
@@ -274,7 +277,8 @@ function buildNoopRoot(): SubPrefix {
 		openCompose: noop,
 		openAnnotationsTable: noop,
 		openNotifications: noop,
-		openChat: noop
+		openChat: noop,
+		toggleHighlights: noop
 	});
 }
 

@@ -19,6 +19,7 @@
 		type SubPrefix
 	} from '$lib/wm/leader';
 	import { annotationsBufferId, rootFromReaderId } from '$lib/components/annotations/table-model';
+	import { readerActions, shellKeys } from '$lib/wm/reader-actions';
 	import { commands, commandInShell } from '$lib/wm/commands';
 	import {
 		effectiveKeybinding,
@@ -784,6 +785,11 @@
 			closeMinibuffer();
 			return;
 		}
+		if (cmd.id === 'tendrl-highlights-drawer') {
+			closeMinibuffer();
+			toggleHighlights();
+			return;
+		}
 		if (cmd.id === 'tendrl-annotations-table') {
 			openAnnotationsTable();
 			closeMinibuffer();
@@ -1165,8 +1171,20 @@
 			}),
 		openCompose,
 		openAnnotationsTable,
-		openNotifications
+		openNotifications,
+		toggleHighlights
 		});
+	}
+
+	// SPC t h — the focused reader's highlights drawer, keyboard in it.
+	function toggleHighlights() {
+		const fb = focusedBuffer;
+		const act = fb?.kind === 'reader' ? readerActions.get(fb.id) : undefined;
+		if (!act) {
+			app.pushToast('Open a publication in a reader first', 'info');
+			return;
+		}
+		act.toggleHighlights();
 	}
 
 	// Annotations table for the focused reader (docs/annotations-table-contract.org).
@@ -1301,6 +1319,9 @@
 	const focusedBuffer = $derived(store.focusedBuffer());
 
 	const leaderOpen = $derived(prefixPath[0] === 'SPC');
+	$effect(() => {
+		shellKeys.leaderPending = leaderOpen;
+	});
 
 	const currentLeaderNode = $derived.by<LeaderNode | null>(() => {
 		if (!leaderOpen) return null;
