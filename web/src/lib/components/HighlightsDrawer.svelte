@@ -8,6 +8,7 @@
 	import { marksOf, type Highlighter, type HighlightMark } from '$lib/discussions/highlights';
 	import { markSampleStyle } from '$lib/discussions/colors';
 	import MarkToggles from './MarkToggles.svelte';
+	import EventContent from './EventContent.svelte';
 	import type { HighlightAttached } from '$lib/api';
 	import { flattenThread } from '$lib/discussions/thread';
 	import { getActiveStore } from '$lib/wm/buffer-store.svelte';
@@ -696,7 +697,7 @@
 									</div>
 								{/if}
 								{#if att?.annotation && !(panel?.id === entry.id && panel.kind === 'annotate')}
-									<div class="hl-why" title="The highlighter's annotation">{att.annotation.content}</div>
+									<div class="hl-why" title="The highlighter's annotation"><EventContent event={att.annotation} /></div>
 								{/if}
 								{#if panel?.id === entry.id}
 									<div class="hl-panel">
@@ -704,7 +705,7 @@
 											{#each flattenThread(att?.comments ?? []) as node (node.event.id)}
 												<div class="hl-cmt" style="margin-left: {Math.min(node.depth, 4) * 10}px">
 													<span class="hl-cmt__by">{getAuthorDisplayName(node.event.pubkey)}</span>
-													<span class="hl-cmt__t">{node.event.content}</span>
+													<span class="hl-cmt__t"><EventContent event={node.event} /></span>
 												</div>
 											{:else}
 												<div class="hl-actions__hint">no comments yet</div>
