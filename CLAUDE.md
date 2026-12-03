@@ -123,6 +123,10 @@ Engine-level `NetworkMode` toggle and a ring buffer of recent relay fetch activi
   (50) events asks first, in every mode — the picker's sends included
   (`PublishIntent.bulk`; PublishConfirmModal asks "are you sure…", Enter
   doesn't confirm; the answer can only narrow a picker's relays).
+  Its second button, "Yes + make these my default relays", saves them as
+  the picker's pre-ticked relays (`broadcast-defaults.svelte.ts`,
+  localStorage; broadcast mode only, events still start unticked; the
+  picker's "clear" drops them).
 - **Stop**: `POST /api/v1/network/publish-cancel {operation_id}` trips the
   op's `CancellationToken`; `publish_and_verify` drops every relay's sends
   and reports the rest "stopped by you". The progress toast has a stop

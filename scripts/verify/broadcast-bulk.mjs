@@ -28,7 +28,8 @@ await send('Runtime.enable'); await send('Page.enable');
 const RELAY = opt('relay', 'theforest.nostr1.com');
 const text = (sel) => ev(`(document.querySelector(${JSON.stringify(sel)})?.textContent ?? '').replace(/\\s+/g,' ').trim()`);
 const openPicker = async () => {
-	await clickJs(`document.querySelector('button[title^="Tools"]')`); await sleep(700);
+	// The tools sheet may still be open from last time — Tools toggles it.
+	if (!(await rectOf(byText('button', /⇡ broadcast/)))) { await clickJs(`document.querySelector('button[title^="Tools"]')`); await sleep(700); }
 	await clickJs(byText('button', /⇡ broadcast/));
 	return waitFor('.bk-modal .bk-list li', 30, 300);
 };
@@ -78,6 +79,26 @@ const resultUp = await waitFor('.bk-result li', 40, 250);
 check('stopped', resultUp && /stopped by you/.test(await text('.bk-result')), await text('.bk-result'));
 check('picker-free', (await count('.bk-stop')) === 0 && !(await ev(`document.querySelector('.bk-mode-btn').disabled`)));
 await shot('stopped');
+
+// 3b. "Yes + make these my default relays" → the picker pre-ticks them next time.
+await ev(`localStorage.removeItem('tendrl.broadcast.defaultRelays')`);
+await clickJs(`document.querySelector('.bk-go')`); await waitFor('.rf-bulk', 30, 200);
+check('default-button', (await count('.rf-action--default')) === 1, await text('.rf-action--default'));
+await shot('bulk-default-button');
+await clickJs(`document.querySelector('.rf-action--default')`);
+await waitFor('.bk-stop', 40, 100); await clickJs(`document.querySelector('.bk-stop')`); await waitFor('.bk-result li', 40, 250);
+check('default-saved', /theforest/.test(await ev(`localStorage.getItem('tendrl.broadcast.defaultRelays') ?? ''`)));
+await clickJs(`document.querySelector('.bk-x')`); await sleep(400);
+await openPicker(); await sleep(400);
+check('default-preticked', (await count('.bk-sec input:checked')) === 1 && (await count('.bk-list input:checked')) === 0, await text('.bk-sec'));
+await shot('default-preticked');
+await clickJs(byText('.bk-mode-btn', /^delete$/)); await sleep(300);
+check('delete-ignores-default', (await count('.bk-sec input:checked')) === 0);
+await clickJs(byText('.bk-mode-btn', /^broadcast$/)); await sleep(300);
+await clickJs(byText('.bk-link', /^clear$/)); await sleep(200);
+await clickJs(`document.querySelector('.bk-x')`); await sleep(400);
+await openPicker(); await sleep(400);
+check('default-cleared', (await count('.bk-sec input:checked')) === 0);
 
 // 4. Delete mode: own only, asks before signing, then signs + sends.
 await clickJs(byText('.bk-mode-btn', /^delete$/)); await sleep(300);

@@ -16,6 +16,7 @@
 	import { resolveConfirm } from '$lib/network/fetch-events.svelte';
 	import { addRelay, getRelayConfig } from '$lib/api';
 	import { getAppState } from '$lib/state.svelte';
+	import { broadcastDefaults } from '$lib/broadcast-defaults.svelte';
 
 	const app = getAppState();
 
@@ -146,6 +147,17 @@
 
 	function confirm() {
 		if (selectedRelays.length === 0) return;
+		resolveConfirm(true, selectedRelays);
+	}
+	// Bulk: yes, and pre-tick these relays in the broadcast picker from now on.
+	function confirmAndDefault() {
+		if (selectedRelays.length === 0) return;
+		broadcastDefaults.set(selectedRelays);
+		app.pushToast(
+			`Default relays: ${selectedRelays.map((u) => u.replace(/^wss?:\/\//, '')).join(', ')}`,
+			'success',
+			3000
+		);
 		resolveConfirm(true, selectedRelays);
 	}
 	function cancel() {
@@ -312,21 +324,33 @@
 
 		<footer class="rf-footer">
 			<button class="rf-action rf-action--ghost" onclick={cancel}>Cancel</button>
-			<button
-				class="rf-action rf-action--primary"
-				onclick={confirm}
-				disabled={selectedRelays.length === 0}
-			>
+			<span class="rf-actions">
+				<button
+					class="rf-action rf-action--primary"
+					onclick={confirm}
+					disabled={selectedRelays.length === 0}
+				>
+					{#if intent.bulk}
+						Yes, send {eventCount} event{plural(eventCount)} to {selectedRelays.length} relay{plural(
+							selectedRelays.length
+						)}
+					{:else}
+						{isPublication ? 'Publish' : 'Broadcast'} to {selectedRelays.length} relay{plural(
+							selectedRelays.length
+						)}
+					{/if}
+				</button>
 				{#if intent.bulk}
-					Yes, send {eventCount} event{plural(eventCount)} to {selectedRelays.length} relay{plural(
-						selectedRelays.length
-					)}
-				{:else}
-					{isPublication ? 'Publish' : 'Broadcast'} to {selectedRelays.length} relay{plural(
-						selectedRelays.length
-					)}
+					<button
+						class="rf-action rf-action--default"
+						onclick={confirmAndDefault}
+						disabled={selectedRelays.length === 0}
+						title="Send, and pre-tick these relays in the broadcast picker from now on (events still start unticked)"
+					>
+						Yes + make these my default relays
+					</button>
 				{/if}
-			</button>
+			</span>
 		</footer>
 	</div>
 </div>
@@ -605,6 +629,16 @@
 		flex-shrink: 0;
 	}
 
+	.rf-actions {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 6px;
+	}
+	.rf-action--default {
+		border-color: var(--green);
+		color: var(--green);
+	}
 	.rf-footer {
 		display: flex;
 		justify-content: flex-end;
