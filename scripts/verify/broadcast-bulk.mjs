@@ -80,25 +80,32 @@ check('stopped', resultUp && /stopped by you/.test(await text('.bk-result')), aw
 check('picker-free', (await count('.bk-stop')) === 0 && !(await ev(`document.querySelector('.bk-mode-btn').disabled`)));
 await shot('stopped');
 
-// 3b. "Yes + make these my default relays" → the picker pre-ticks them next time.
-await ev(`localStorage.removeItem('tendrl.broadcast.defaultRelays')`);
+// 3b. "Yes + don't ask again for these relays" → engine `bulk` set; the next
+//     bulk send to them goes out without the question. Picker pre-ticks nothing.
+const bulkUrls = () => ev(`fetch('/api/v1/relays').then(r=>r.json()).then(c=>(c.bulk?.urls??[]).join(' '))`);
+const setBulk = (on) => ev(`fetch('/api/v1/config/update',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({${on ? 'add_relay' : 'remove_relay'}:{set:'bulk',url:'wss://${RELAY}'}})}).then(r=>r.ok)`);
+await setBulk(false);
 await clickJs(`document.querySelector('.bk-go')`); await waitFor('.rf-bulk', 30, 200);
-check('default-button', (await count('.rf-action--default')) === 1, await text('.rf-action--default'));
-await shot('bulk-default-button');
+check('trust-button', /don't ask again/.test(await text('.rf-action--default')), await text('.rf-action--default'));
+await shot('bulk-trust-button');
 await clickJs(`document.querySelector('.rf-action--default')`);
 await waitFor('.bk-stop', 40, 100); await clickJs(`document.querySelector('.bk-stop')`); await waitFor('.bk-result li', 40, 250);
-check('default-saved', /theforest/.test(await ev(`localStorage.getItem('tendrl.broadcast.defaultRelays') ?? ''`)));
+await sleep(500);
+check('trust-saved', new RegExp(RELAY).test(await bulkUrls()), await bulkUrls());
 await clickJs(`document.querySelector('.bk-x')`); await sleep(400);
 await openPicker(); await sleep(400);
-check('default-preticked', (await count('.bk-sec input:checked')) === 1 && (await count('.bk-list input:checked')) === 0, await text('.bk-sec'));
-await shot('default-preticked');
-await clickJs(byText('.bk-mode-btn', /^delete$/)); await sleep(300);
-check('delete-ignores-default', (await count('.bk-sec input:checked')) === 0);
-await clickJs(byText('.bk-mode-btn', /^broadcast$/)); await sleep(300);
-await clickJs(byText('.bk-link', /^clear$/)); await sleep(200);
+check('nothing-preticked', (await count('.bk-sec input:checked')) === 0 && (await count('.bk-list input:checked')) === 0, await text('.bk-sec'));
+await clickJs(byText('.bk-bar button', /^all$/)); await tickRelay(); await sleep(300);
+await clickJs(`document.querySelector('.bk-go')`);
+const asked = await waitFor('.rf-bulk', 8, 250);
+check('trusted-skips-ask', !asked && (await waitFor('.bk-stop', 20, 100)));
+await shot('trusted-sending');
+if ((await count('.bk-stop')) > 0) { await clickJs(`document.querySelector('.bk-stop')`); await waitFor('.bk-result li', 40, 250); }
+if (asked) await clickJs(`document.querySelector('.rf-action--ghost')`);
+await setBulk(false); await sleep(300);
+check('trust-removed', !new RegExp(RELAY).test(await bulkUrls()));
 await clickJs(`document.querySelector('.bk-x')`); await sleep(400);
 await openPicker(); await sleep(400);
-check('default-cleared', (await count('.bk-sec input:checked')) === 0);
 
 // 4. Delete mode: own only, asks before signing, then signs + sends.
 await clickJs(byText('.bk-mode-btn', /^delete$/)); await sleep(300);

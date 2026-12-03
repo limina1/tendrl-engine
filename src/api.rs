@@ -4289,6 +4289,9 @@ pub async fn relay_config_handler(State(engine): State<AppState>) -> Json<Value>
         "fetch": { "urls": rc.fetch.urls, "kinds": rc.fetch.kinds },
         "broadcast": { "urls": rc.broadcast.urls, "kinds": rc.broadcast.kinds },
         "auth": { "urls": rc.auth.urls, "kinds": rc.auth.kinds },
+        // Bulk-trusted relays: a >50-event send to only these skips the
+        // "are you sure" (set name `bulk` in /config/update).
+        "bulk": { "urls": rc.bulk },
         // Search relays — a per-relay flag like the sets above (set
         // name `search` in /config/update add_relay / remove_relay).
         "search": { "urls": rc.search },

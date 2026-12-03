@@ -135,6 +135,11 @@ pub struct RelayConfig {
     /// URLs filled at runtime from `relays.json`.
     #[serde(skip, default)]
     pub search: Vec<String>,
+    /// Bulk-trusted relays (`relay_store::RelaySets::bulk`): a send of
+    /// more than 50 events to only these skips the "are you sure".
+    /// Filled at runtime from `relays.json`.
+    #[serde(skip, default)]
+    pub bulk: Vec<String>,
     /// User-defined named relay sets (NIP-51 kind 30002). Loaded from
     /// `relays.json` at runtime; never deserialized from TOML.
     #[serde(skip, default)]
@@ -245,6 +250,7 @@ impl Default for RelayConfig {
             broadcast: default_broadcast(),
             auth: default_auth(),
             search: Vec::new(),
+            bulk: Vec::new(),
             named_sets: Vec::new(),
             search_kinds: std::collections::BTreeMap::new(),
             inactive: std::collections::BTreeMap::new(),
@@ -305,6 +311,7 @@ impl RelayConfig {
             "broadcast" => Some(&mut self.broadcast.urls),
             "auth" => Some(&mut self.auth.urls),
             "search" => Some(&mut self.search),
+            "bulk" => Some(&mut self.bulk),
             _ => None,
         }
     }
@@ -319,6 +326,7 @@ impl RelayConfig {
         self.broadcast.urls = sets.broadcast.clone();
         self.auth.urls = sets.auth.clone();
         self.search = sets.search.clone();
+        self.bulk = sets.bulk.clone();
         self.named_sets = sets.named.clone();
         self.search_kinds = sets.search_kinds.clone();
         self.inactive = sets.inactive.clone();

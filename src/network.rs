@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -194,6 +194,10 @@ pub struct NetworkActivity {
     /// In-flight publish operations' stop switches, keyed by operation_id
     /// (`cancel_publish`). An entry lives as long as its `PublishOperation`.
     publish_cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// Bulk-trusted relays (normalized), mirrored from the relay config
+    /// by the engine on every relay mutation: a bulk publish whose relays
+    /// are all in here skips the "are you sure" (`asks_bulk`).
+    bulk_trusted: Mutex<HashSet<String>>,
 }
 
 impl NetworkActivity {
@@ -211,6 +215,7 @@ impl NetworkActivity {
             events,
             pending: tokio::sync::Mutex::new(HashMap::new()),
             session: Mutex::new(SessionRelays::default()),
+            bulk_trusted: Mutex::new(HashSet::new()),
             publish_cancels: Mutex::new(HashMap::new()),
         }
     }
@@ -644,7 +649,7 @@ impl NetworkActivity {
             });
             return Ok(self.publish_op(operation_id, Vec::new()));
         }
-        let bulk = is_bulk(event_ids.len());
+        let bulk = self.asks_bulk(event_ids.len(), &relays);
         let needs_confirmation = !self.is_auto() || bulk;
         self.emit(FetchEvent::PublishIntent {
             operation_id: operation_id.clone(),
@@ -696,6 +701,30 @@ impl NetworkActivity {
 }
 
 impl NetworkActivity {
+    /// Replace the bulk-trusted relay set (`RelaySets::bulk`).
+    pub fn set_bulk_trusted(&self, urls: &[String]) {
+        let set = urls
+            .iter()
+            .map(|u| crate::relay_url::normalize_relay_url(u))
+            .filter(|u| !u.is_empty())
+            .collect();
+        *self.bulk_trusted.lock().unwrap() = set;
+    }
+
+    /// Does a publish of `event_count` events to `relays` need the bulk
+    /// "are you sure"? Yes past `BULK_CONFIRM_EVENTS`, unless every relay
+    /// is bulk-trusted (the user said "yes, and don't ask for these").
+    pub fn asks_bulk(&self, event_count: usize, relays: &[String]) -> bool {
+        if !is_bulk(event_count) {
+            return false;
+        }
+        let trusted = self.bulk_trusted.lock().unwrap();
+        relays.is_empty()
+            || !relays
+                .iter()
+                .all(|r| trusted.contains(&crate::relay_url::normalize_relay_url(r)))
+    }
+
     /// Open a publish operation the user already approved in a dedicated
     /// picker (the broadcast modal): not mode-gated — the picker *is* the
     /// confirmation — except a bulk send (`is_bulk`), which still asks
@@ -717,7 +746,7 @@ impl NetworkActivity {
         let operation_id = client_id
             .and_then(client_operation_id)
             .unwrap_or_else(next_operation_id);
-        let bulk = is_bulk(event_ids.len());
+        let bulk = self.asks_bulk(event_ids.len(), &relays);
         self.emit(FetchEvent::PublishIntent {
             operation_id: operation_id.clone(),
             label,
@@ -2308,6 +2337,37 @@ mod tests {
         })
         .await;
         assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn bulk_trusted_relays_skip_the_ask_only_when_all_are_trusted() {
+        let ids: Vec<String> = (0..=BULK_CONFIRM_EVENTS)
+            .map(|i| format!("id{i}"))
+            .collect();
+        let net = std::sync::Arc::new(NetworkActivity::new(NetworkMode::Auto));
+        net.set_bulk_trusted(&["wss://A/".into()]);
+        assert!(!net.asks_bulk(ids.len(), &["wss://a".into()]));
+        assert!(net.asks_bulk(ids.len(), &["wss://a".into(), "wss://b".into()]));
+        assert!(net.asks_bulk(ids.len(), &[]));
+        assert!(!net.asks_bulk(BULK_CONFIRM_EVENTS, &["wss://b".into()]));
+        // All trusted: the approved path opens without waiting.
+        let op = net
+            .begin_publish_operation_approved(
+                "kb".into(),
+                vec!["wss://a".into()],
+                ids.clone(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("trusted bulk is not gated");
+        assert_eq!(op.relays(), ["wss://a".to_string()]);
+        let op = net
+            .begin_publish_operation("kb".into(), vec!["wss://a".into()], ids, None, None)
+            .await
+            .expect("trusted bulk in auto is not gated");
+        assert_eq!(op.relays(), ["wss://a".to_string()]);
     }
 
     #[test]

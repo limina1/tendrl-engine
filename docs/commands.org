@@ -3302,6 +3302,7 @@ MINE=$(curl -s "$B/broadcast/plan?coord=30040:$UPK:kb" | jq -c "[.rows[]|select(
 # (bulk: this blocks on the confirm — approve via fetch-confirm, see "Driving the Confirm-mode intent flow")
 curl -s -XPOST $B/broadcast/delete -H "$J" -d "{\"ids\":$MINE,\"relays\":[\"wss://theforest.nostr1.com\"]}"
 curl -s -XPOST $B/network/publish-cancel -H "$J" -d '{"operation_id":"op-…"}'   # {"cancelled":true|false}
+curl -s -XPOST $B/config/update -H "$J" -d '{"add_relay":{"set":"bulk","url":"wss://theforest.nostr1.com"}}'   # bulk-trust: >50 to it no longer asks (remove_relay undoes)
 # GUI (chromium --headless=new --remote-debugging-port=9333 --user-data-dir=<prof> about:blank)
 node scripts/verify/broadcast-bulk.mjs --port 3131 --search k:30040   # 29 checks
 #+end_src

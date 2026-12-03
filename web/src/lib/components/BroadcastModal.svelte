@@ -13,7 +13,6 @@
 	import * as api from '$lib/api';
 	import { getAppState } from '$lib/state.svelte';
 	import { confirmState } from '$lib/network/fetch-events.svelte';
-	import { broadcastDefaults } from '$lib/broadcast-defaults.svelte';
 
 	const app = getAppState();
 	const req = $derived(app.broadcastModal);
@@ -52,20 +51,12 @@
 	function selectable(r: api.BroadcastRow): boolean {
 		return !deleting || (!!me && r.pubkey === me);
 	}
-	/** Broadcast starts with your default relays ticked (if you set any and
-	 *  they're on offer); delete always starts with none. */
-	function defaultRelayPick(m: 'broadcast' | 'delete', offered: string[]): Record<string, boolean> {
-		const on: Record<string, boolean> = {};
-		if (m === 'broadcast')
-			for (const u of broadcastDefaults.relays) if (offered.includes(u)) on[u] = true;
-		return on;
-	}
 	function setMode(m: 'broadcast' | 'delete') {
 		if (m === mode || sending) return;
 		mode = m;
-		// A mode switch starts over: no event ticked, no stale result.
+		// A mode switch starts over: nothing ticked, no stale result.
 		picked = {};
-		relayOn = defaultRelayPick(m, (plan?.relays ?? []).map((r) => r.url));
+		relayOn = {};
 		result = null;
 		sendErr = null;
 	}
@@ -87,8 +78,8 @@
 				// with what the user picked here (an 800-event knowledge base once
 				// went to every publish relay off the old pre-ticked defaults).
 				picked = {};
+				relayOn = {};
 				mode = openMode;
-				relayOn = defaultRelayPick(openMode, p.relays.map((r) => r.url));
 				result = null;
 			})
 			.catch((e) => {
@@ -289,12 +280,6 @@
 					{:else}
 						<span class="bk-hint">no publish or broadcast relays configured — add one in the relays buffer</span>
 					{/each}
-					{#if !deleting && broadcastDefaults.relays.length}
-						<span class="bk-hint">
-							defaults pre-ticked
-							<button class="bk-link" onclick={() => broadcastDefaults.clear()} title="Stop pre-ticking relays">clear</button>
-						</span>
-					{/if}
 				</div>
 
 				{#if deleting}
@@ -610,15 +595,6 @@
 		border-radius: var(--r-sm, 3px);
 		background: var(--bg);
 		color: var(--fg);
-	}
-	.bk-link {
-		font: inherit;
-		border: none;
-		background: none;
-		padding: 0;
-		color: var(--blue);
-		text-decoration: underline;
-		cursor: pointer;
 	}
 	.bk-stop {
 		font: inherit;

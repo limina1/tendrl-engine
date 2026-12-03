@@ -2051,6 +2051,8 @@ export function getRelayConfig() {
 		/** NIP-42 opt-in set: relays the engine authenticates to when
 		 *  challenged. Local-only, never published. */
 		auth: { urls: string[]; kinds: number[] };
+		/** Bulk-trusted relays: >50-event sends to only these skip the ask. */
+		bulk?: { urls: string[] };
 		/** Search relays — a per-relay flag. A search relay joins the read
 		 *  relays for every fetch whose kinds it serves. */
 		search: { urls: string[] };

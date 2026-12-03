@@ -16,7 +16,6 @@
 	import { resolveConfirm } from '$lib/network/fetch-events.svelte';
 	import { addRelay, getRelayConfig } from '$lib/api';
 	import { getAppState } from '$lib/state.svelte';
-	import { broadcastDefaults } from '$lib/broadcast-defaults.svelte';
 
 	const app = getAppState();
 
@@ -149,16 +148,18 @@
 		if (selectedRelays.length === 0) return;
 		resolveConfirm(true, selectedRelays);
 	}
-	// Bulk: yes, and pre-tick these relays in the broadcast picker from now on.
-	function confirmAndDefault() {
+	// Bulk: yes, and mark these relays bulk-trusted (engine `bulk` set, the
+	// relays screen's `bulk` flag) — a later >50-event send to only these
+	// goes out without this question.
+	async function confirmAndTrust() {
 		if (selectedRelays.length === 0) return;
-		broadcastDefaults.set(selectedRelays);
-		app.pushToast(
-			`Default relays: ${selectedRelays.map((u) => u.replace(/^wss?:\/\//, '')).join(', ')}`,
-			'success',
-			3000
-		);
-		resolveConfirm(true, selectedRelays);
+		const relays = [...selectedRelays];
+		resolveConfirm(true, relays);
+		const saved = await Promise.allSettled(relays.map((u) => addRelay('bulk', u)));
+		const short = relays.map((u) => u.replace(/^wss?:\/\//, '')).join(', ');
+		if (saved.every((s) => s.status === 'fulfilled'))
+			app.pushToast(`Bulk sends to ${short} won't ask again — the relays screen's bulk flag undoes it`, 'success', 4000);
+		else app.pushToast(`Sent, but couldn't save the bulk flag for ${short}`, 'error', 4000);
 	}
 	function cancel() {
 		resolveConfirm(false);
@@ -343,11 +344,11 @@
 				{#if intent.bulk}
 					<button
 						class="rf-action rf-action--default"
-						onclick={confirmAndDefault}
+						onclick={confirmAndTrust}
 						disabled={selectedRelays.length === 0}
-						title="Send, and pre-tick these relays in the broadcast picker from now on (events still start unticked)"
+						title="Send, and from now on send more than 50 events to these relays without asking (the relays screen's bulk flag)"
 					>
-						Yes + make these my default relays
+						Yes + don't ask again for these relays
 					</button>
 				{/if}
 			</span>
