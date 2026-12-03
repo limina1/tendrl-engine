@@ -36,15 +36,11 @@
 			.then((p) => {
 				if (!live) return;
 				plan = p;
-				const sel: Record<string, boolean> = {};
-				for (const r of p.rows) sel[r.id] = !r.deleted;
-				picked = sel;
-				// More than one event: every relay starts unticked — a bulk send
-				// goes only where the user ticks, never to the whole publish set.
-				const many = p.rows.length > 1;
-				const on: Record<string, boolean> = {};
-				for (const r of p.relays) on[r.url] = !many && (r.publish || r.broadcast);
-				relayOn = on;
+				// Nothing starts ticked — no event, no relay. A send goes out only
+				// with what the user picked here (an 800-event knowledge base once
+				// went to every publish relay off the old pre-ticked defaults).
+				picked = {};
+				relayOn = {};
 			})
 			.catch((e) => {
 				if (live) loadErr = e instanceof Error ? e.message : String(e);
@@ -268,6 +264,26 @@
 				{/if}
 				{#if sendErr}<div class="bk-err">{sendErr}</div>{/if}
 
+				<div class="bk-target" class:bk-target--armed={sendIds.length > 0 && relays.length > 0}>
+					<div class="bk-count">
+						<span class="bk-big">{sendIds.length}</span>
+						event{sendIds.length === 1 ? '' : 's'}
+						<span class="bk-arrow">→</span>
+						<span class="bk-big">{relays.length}</span>
+						relay{relays.length === 1 ? '' : 's'}
+					</div>
+					<div class="bk-dest">
+						{#if relays.length}
+							{relays.map((u) => u.replace(/^wss:\/\//, '')).join(' · ')}
+						{:else}
+							no relay ticked — nothing will be sent
+						{/if}
+					</div>
+					<div class="bk-mode">
+						network: {plan.local_mode ? 'local' : 'online'} — broadcast sends in every mode, local included
+					</div>
+				</div>
+
 				<footer class="bk-foot">
 					{#if hiddenPicked}
 						<span class="bk-hint">{hiddenPicked} selected but hidden — not sent</span>
@@ -375,6 +391,40 @@
 	.bk-bar button:disabled {
 		opacity: 0.5;
 		cursor: default;
+	}
+	.bk-target {
+		padding: 8px 10px;
+		border: 1px solid var(--panel-border);
+		border-left: 4px solid var(--state-local);
+		border-radius: var(--r-sm, 3px);
+		background: var(--bg-surface);
+	}
+	.bk-target--armed {
+		border-color: var(--orange);
+		border-left-color: var(--orange);
+	}
+	.bk-count {
+		font-size: 1.15em;
+	}
+	.bk-big {
+		font-size: 1.8em;
+		font-weight: 700;
+		line-height: 1;
+	}
+	.bk-target--armed .bk-big {
+		color: var(--orange);
+	}
+	.bk-arrow {
+		margin: 0 4px;
+	}
+	.bk-dest {
+		margin-top: 4px;
+		word-break: break-all;
+	}
+	.bk-mode {
+		margin-top: 2px;
+		color: var(--base7);
+		font-size: 0.9em;
 	}
 	.bk-chip {
 		display: inline-flex;
