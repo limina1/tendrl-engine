@@ -59,7 +59,7 @@ check('summary-armed', new RegExp(`^${rows} events → 1 relay$`).test(summ) && 
 await shot('armed');
 await clickJs(`document.querySelector('.bk-go')`);
 check('bulk-confirm', await waitFor('.rf-bulk', 30, 200), await text('.rf-bulk'));
-check('bulk-question', new RegExp(`Are you sure you want to broadcast ${rows} events to 1 relay`).test(await text('.rf-bulk')), await text('.rf-bulk'));
+check('bulk-question', new RegExp(`^ARE .* you want to broadcast ${rows} events to 1 relay`).test(await text('.rf-bulk')), await text('.rf-bulk'));
 check('picker-yields', await ev(`getComputedStyle(document.querySelector('.bk-backdrop')).visibility === 'hidden'`));
 await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }); await sleep(400);
 check('enter-does-not-confirm', (await count('.rf-bulk')) === 1);

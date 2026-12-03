@@ -158,6 +158,24 @@
 		if (e.key === 'Enter' && !intent.bulk && (e.target as HTMLElement).tagName !== 'INPUT') confirm();
 	}
 
+	// "YOU SURE", zalgoized — combining marks stacked on each letter.
+	// Seeded, so it's the same glyph soup every time (no flicker on
+	// re-render). Moderate depth: still readable, and screen readers get
+	// the plain words via aria-label.
+	const ZALGO_UP = [0x030d, 0x030e, 0x0304, 0x0305, 0x033f, 0x0311, 0x0306, 0x0310, 0x0352, 0x0357, 0x0351, 0x0307, 0x0308, 0x030a, 0x0342, 0x0343, 0x0344, 0x034a, 0x034b, 0x034c, 0x0303, 0x0302, 0x030c, 0x0350, 0x0300, 0x0301, 0x030b, 0x030f, 0x0312, 0x0313, 0x0314, 0x033d];
+	const ZALGO_MID = [0x0315, 0x031b, 0x0340, 0x0341, 0x0358, 0x0321, 0x0322, 0x0327, 0x0328, 0x0334, 0x0335, 0x0336, 0x035c, 0x035d, 0x035e, 0x035f, 0x0360, 0x0362, 0x0338, 0x0337, 0x0361];
+	const ZALGO_DOWN = [0x0316, 0x0317, 0x0318, 0x0319, 0x031c, 0x031d, 0x031e, 0x031f, 0x0320, 0x0324, 0x0325, 0x0326, 0x0329, 0x032a, 0x032b, 0x032c, 0x032d, 0x032e, 0x032f, 0x0330, 0x0331, 0x0332, 0x0333, 0x0339, 0x033a, 0x033b, 0x033c, 0x0345, 0x0347, 0x0348, 0x0349, 0x034d, 0x034e, 0x0353, 0x0354, 0x0355, 0x0356, 0x0359, 0x035a, 0x0323];
+	function zalgo(text: string, seed = 0x5eed): string {
+		let x = seed;
+		const rnd = (n: number) => ((x = (x * 1103515245 + 12345) & 0x7fffffff) % n);
+		const pick = (set: number[], n: number) =>
+			Array.from({ length: n }, () => String.fromCharCode(set[rnd(set.length)])).join('');
+		return [...text]
+			.map((c) => (c === ' ' ? c : c + pick(ZALGO_UP, 4 + rnd(4)) + pick(ZALGO_MID, rnd(2)) + pick(ZALGO_DOWN, 4 + rnd(4))))
+			.join('');
+	}
+	const YOU_SURE = zalgo('YOU SURE');
+
 	const eventCount = $derived(manifest?.total ?? intent.event_ids.length);
 	const verb = $derived(
 		isDelete
@@ -193,7 +211,7 @@
 
 		{#if intent.bulk}
 			<div class="rf-bulk" role="alert">
-				<strong class="rf-bulk-ask">Are you sure</strong> you want to {verb}
+				<strong class="rf-bulk-ask" aria-label="Are you sure">ARE <span aria-hidden="true">{YOU_SURE}</span></strong> you want to {verb}
 				<strong>{eventCount} event{plural(eventCount)}</strong> to
 				<strong>{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
 				<div class="rf-bulk-relays">
@@ -421,7 +439,9 @@
 	}
 	.rf-bulk {
 		margin: 8px 0;
-		padding: 10px 12px;
+		/* Room for the zalgo marks above and below the line. */
+		padding: 26px 12px 20px;
+		line-height: 2.2;
 		border: 1px solid var(--red);
 		border-left: 4px solid var(--red);
 		border-radius: var(--r-sm, 3px);
