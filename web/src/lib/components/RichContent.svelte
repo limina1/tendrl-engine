@@ -13,6 +13,7 @@
 	import { highlighterChoice } from '$lib/discussions/highlighter-choice.svelte';
 	import { getAuthorDisplayName, hasAuthorName } from '$lib/discussions/authors.svelte';
 	import { highlightDisplay } from '$lib/discussions/highlight-display.svelte';
+	import { countsLabel, wantHighlightCounts } from '$lib/discussions/highlight-counts.svelte';
 	import type { HighlightSpan } from '$lib/discussions/highlights';
 	import {
 		buildSegments,
@@ -208,17 +209,37 @@
 	}
 
 	// Attribution: a highlight is someone's mark on the page — hovering it
-	// shows a tiny tooltip at the pointer naming who published it (every
-	// layer, top first); clicking it opens the drawer on it (ReaderBuffer).
-	let tip = $state<{ x: number; y: number; lines: string[] } | null>(null);
+	// shows a tiny tooltip at the pointer naming who published it and what
+	// hangs off it (every layer, top first: "Lens · proposal — 1 annotation,
+	// 3 comments"); clicking it opens the topmost highlight's event menu —
+	// except inside a view with a highlights drawer (`data-hl-click="drawer"`,
+	// the reader), where the click opens the drawer on it instead.
+	let tip = $state<{ x: number; y: number; layers: HighlightSegmentInfo['layers'] } | null>(null);
 	function showTip(e: MouseEvent, h: HighlightSegmentInfo) {
-		tip = {
-			x: e.clientX + 12,
-			y: e.clientY + 14,
-			lines: [...h.layers]
-				.reverse()
-				.map((l) => `${getAuthorDisplayName(l.pubkey)}${l.highlighter?.label ? ` · ${l.highlighter.label}` : ''}`)
-		};
+		tip = { x: e.clientX + 12, y: e.clientY + 14, layers: h.layers };
+	}
+	const tipLines = $derived(
+		tip
+			? [...tip.layers].reverse().map((l) => {
+					const who = `${getAuthorDisplayName(l.pubkey)}${l.highlighter?.label ? ` · ${l.highlighter.label}` : ''}`;
+					const n = countsLabel(l.id);
+					return n ? `${who} — ${n}` : who;
+				})
+			: []
+	);
+	$effect(() => {
+		if (spans.length) untrack(() => wantHighlightCounts(spans.map((s) => s.id)));
+	});
+	function markClick(e: MouseEvent, h: HighlightSegmentInfo) {
+		if ((e.target as HTMLElement).closest('a, button')) return; // a link under a highlight
+		const sel = window.getSelection();
+		if (sel && !sel.isCollapsed) return; // selecting, not clicking
+		if (app.highlightMode) return; // capturing — clicks belong to selection
+		if ((e.currentTarget as HTMLElement).closest('[data-hl-click="drawer"]')) return;
+		const id = h.layers[h.layers.length - 1]?.id;
+		if (!id || !/^[0-9a-f]{64}$/i.test(id)) return; // the live capture preview
+		tip = null;
+		app.getEventForModal(id);
 	}
 
 	type HighlightSegmentInfo = Extract<ContentSegment, { type: 'highlight' }>['highlight'];
@@ -394,13 +415,13 @@
      spans), so a wikilink under a highlight stays a live link. The mark
      carries no data-src-end: selection capture resolves the innermost stamped
      element, which is always one of the parts. -->
-{#snippet run(seg: ContentSegment)}{#if seg.type === 'highlight'}<mark class="hl-overlay" data-hl-ids={seg.highlight.layers.map((l) => l.id).join(' ')} data-src-start={seg.srcStart} style={styleFor(seg.highlight)} onmousemove={(e) => showTip(e, seg.highlight)} onmouseleave={() => (tip = null)}>{#each seg.parts as part, j (j)}{@render atom(part)}{/each}</mark>{:else}{@render atom(seg)}{/if}{/snippet}
+{#snippet run(seg: ContentSegment)}{#if seg.type === 'highlight'}<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions --><mark class="hl-overlay" data-hl-ids={seg.highlight.layers.map((l) => l.id).join(' ')} data-src-start={seg.srcStart} style={styleFor(seg.highlight)} onmousemove={(e) => showTip(e, seg.highlight)} onmouseleave={() => (tip = null)} onclick={(e) => markClick(e, seg.highlight)}>{#each seg.parts as part, j (j)}{@render atom(part)}{/each}</mark>{:else}{@render atom(seg)}{/if}{/snippet}
 <!-- A table is a scrollable grid inside the pre: each cell renders the
      source runs of its range (stamped), the pipes and rule row are not
      drawn. Header rows (th) go in thead. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <pre class="section-content" class:muted bind:this={rootEl} onclick={bodyClick} onkeydown={bodyKeydown}>{#each blocks as b, bi (bi)}{#if b.kind === 'flow'}{#each b.segs as seg, i (i)}{@render run(seg)}{/each}{:else if b.kind === 'fence'}<span class="ly-fencewrap">{#each b.segs as seg, i (i)}{@render run(seg)}{/each}</span>{:else}{@const slots = gridSlots(b.table.rows, b.table.cols)}<span class="ly-tablewrap"><table class="ly-grid"><tbody>{#each b.table.rows as row, ri (ri)}<tr class:ly-grid__head={row.header}>{#each slots[ri] as slot, si (si)}{@const cell = slot.cell >= 0 ? b.cells[ri][slot.cell] ?? [] : []}{@const cs = slot.cell >= 0 ? cellStyle(row.cells[slot.cell]) : undefined}{#if row.header}<th colspan={slot.colspan > 1 ? slot.colspan : undefined} rowspan={slot.rowspan > 1 ? slot.rowspan : undefined} style={cs}><span class="ly-cell">{#each cell as seg, k (k)}{@render run(seg)}{/each}</span></th>{:else}<td colspan={slot.colspan > 1 ? slot.colspan : undefined} rowspan={slot.rowspan > 1 ? slot.rowspan : undefined} style={cs}><span class="ly-cell">{#each cell as seg, k (k)}{@render run(seg)}{/each}</span></td>{/if}{/each}</tr>{/each}</tbody></table></span>{/if}{/each}</pre>
-{#if tip}<div class="hl-tip" use:portal style="left: {tip.x}px; top: {tip.y}px" role="tooltip">{#each tip.lines as line, i (i)}<div>{line}</div>{/each}</div>{/if}
+{#if tip}<div class="hl-tip" use:portal style="left: {tip.x}px; top: {tip.y}px" role="tooltip">{#each tipLines as line, i (i)}<div>{line}</div>{/each}</div>{/if}
 {#if fnOpen && fnBody}
 	<div
 		class="nd-preview rd-fnpop"
@@ -678,6 +699,7 @@
 	}
 	.hl-overlay {
 		color: inherit;
+		cursor: pointer;
 		padding: 1px 2px;
 		border-radius: 2px;
 	}
