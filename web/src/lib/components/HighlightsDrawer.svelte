@@ -10,6 +10,7 @@
 	import MarkToggles from './MarkToggles.svelte';
 	import type { HighlightAttached } from '$lib/api';
 	import { flattenThread } from '$lib/discussions/thread';
+	import { getActiveStore } from '$lib/wm/buffer-store.svelte';
 	import {
 		highlightDisplay,
 		ALPHA_MIN,
@@ -424,6 +425,33 @@
 		}
 	}
 
+
+	// What hangs off a highlight — counted for the row's badges and the
+	// author header's totals, so a thread under a highlight is seen at a
+	// glance rather than found by hovering a 13px icon.
+	function annCount(id: string): number {
+		const a = attached[id];
+		return a?.annotations?.length ?? (a?.annotation ? 1 : 0);
+	}
+	function cmtCount(id: string): number {
+		return attached[id]?.comment_count ?? 0;
+	}
+	function plural(n: number, one: string): string {
+		return `${n} ${one}${n === 1 ? '' : 's'}`;
+	}
+	// Every annotation (anyone's) with its comments lives in the highlight's
+	// own view — the drawer only edits your own.
+	function openHighlightView(id: string) {
+		try {
+			getActiveStore().openBuffer({
+				className: 'work',
+				buffer: { id: `discussion:${id}`, kind: 'discussion-view', label: 'highlight', kicker: id.slice(0, 8) + '…' }
+			});
+		} catch {
+			onmenu?.(id);
+		}
+	}
+
 	function short(s: string, n: number): string {
 		return s.length > n ? `${s.slice(0, n)}…` : s;
 	}
@@ -519,6 +547,8 @@
 		{#each groups as group (group.pubkey)}
 			{@const isOpen = expanded.has(group.pubkey)}
 			{@const hidden = hiddenAuthors.has(group.pubkey)}
+			{@const gAnn = group.highlights.reduce((n, h) => n + annCount(h.id), 0)}
+			{@const gCmt = group.highlights.reduce((n, h) => n + cmtCount(h.id), 0)}
 			<li class="hl-author" class:hidden data-pk={group.pubkey}>
 				<div class="hl-author-head">
 				<button
@@ -547,6 +577,8 @@
 					aria-expanded={isOpen}
 					aria-label="{isOpen ? 'Collapse' : 'Expand'} highlights ({group.highlights.length})"
 				>
+					{#if gAnn}<span class="hl-tot hl-tot--ann" title={plural(gAnn, 'annotation')}>✎ {gAnn}</span>{/if}
+					{#if gCmt}<span class="hl-tot hl-tot--cmt" title={plural(gCmt, 'comment')}>💬 {gCmt}</span>{/if}
 					<span class="hl-count">{group.highlights.length}</span>
 					<span class="hl-chevron" class:open={isOpen}>▸</span>
 				</button>
@@ -556,6 +588,8 @@
 						{#each group.highlights as entry (entry.id)}
 							{@const mine = !!mypubkey && entry.pubkey === mypubkey}
 							{@const att = attached[entry.id]}
+							{@const nAnn = annCount(entry.id)}
+							{@const nCmt = cmtCount(entry.id)}
 							<li
 								class="hl-entry-wrap"
 								class:selected={selected === entry.id}
@@ -640,6 +674,27 @@
 									>
 								{/if}
 								</div>
+								{#if nAnn || nCmt}
+									<div class="hl-badges">
+										{#if nAnn}
+											<button
+												class="hl-badge hl-badge--ann"
+												onclick={() => openHighlightView(entry.id)}
+												title="Open the highlight with its annotations"
+												>✎ {plural(nAnn, 'annotation')}</button
+											>
+										{/if}
+										{#if nCmt}
+											<button
+												class="hl-badge hl-badge--cmt"
+												class:on={panel?.id === entry.id && panel.kind === 'comment'}
+												onclick={() => openPanel(entry.id, 'comment')}
+												title="Show the comments"
+												>💬 {plural(nCmt, 'comment')}</button
+											>
+										{/if}
+									</div>
+								{/if}
 								{#if att?.annotation && !(panel?.id === entry.id && panel.kind === 'annotate')}
 									<div class="hl-why" title="The highlighter's annotation">{att.annotation.content}</div>
 								{/if}
@@ -834,6 +889,48 @@
 	}
 	.hl-icon.has {
 		color: var(--id-yours);
+	}
+	/* Attached-event badges: coloured like the event menu's chips
+	   (annotations red as their cards, comments orange) so a highlight
+	   with a thread under it reads as one at a glance. */
+	.hl-badges {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin: 0 8px 4px 22px;
+	}
+	.hl-badge {
+		font: inherit;
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		font-weight: 600;
+		padding: 1px 8px;
+		border-radius: 999px;
+		cursor: pointer;
+		border: 1px solid var(--badge-c);
+		color: var(--badge-c);
+		background: color-mix(in srgb, var(--badge-c) 14%, transparent);
+	}
+	.hl-badge:hover,
+	.hl-badge.on {
+		background: color-mix(in srgb, var(--badge-c) 28%, transparent);
+	}
+	.hl-badge--ann,
+	.hl-tot--ann {
+		--badge-c: var(--danger, #d64545);
+	}
+	.hl-badge--cmt,
+	.hl-tot--cmt {
+		--badge-c: #e8872b;
+	}
+	.hl-tot {
+		font-family: var(--font-mono);
+		font-size: calc(var(--t-xs) - 1px);
+		font-weight: 600;
+		padding: 0 5px;
+		border-radius: 999px;
+		color: var(--badge-c);
+		background: color-mix(in srgb, var(--badge-c) 14%, transparent);
 	}
 	.hl-why {
 		margin: 0 8px 4px 22px;
