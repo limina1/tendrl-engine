@@ -11,7 +11,7 @@
 	import { marksOf } from '$lib/discussions/highlights';
 	import { highlightPreview } from '$lib/discussions/highlight-preview.svelte';
 	import { highlighterChoice } from '$lib/discussions/highlighter-choice.svelte';
-	import { getAuthorDisplayName } from '$lib/discussions/authors.svelte';
+	import { getAuthorDisplayName, hasAuthorName } from '$lib/discussions/authors.svelte';
 	import { highlightDisplay } from '$lib/discussions/highlight-display.svelte';
 	import type { HighlightSpan } from '$lib/discussions/highlights';
 	import {
@@ -272,6 +272,16 @@
 			app.openSearchFor(`k:30818 d:${ref.target}`, ref.target);
 	}
 
+	// A mention whose profile wasn't local when it resolved carries the
+	// truncated entity as its label; the profile cache fills the name in
+	// once the kind 0 lands (an explicit `|display` is never replaced).
+	function mentionLabel(ref: ResolvedRef): string {
+		const pk = ref.author_pubkey;
+		if (pk && /^(npub1|nprofile1)/i.test(ref.label) && hasAuthorName(pk))
+			return getAuthorDisplayName(pk);
+		return ref.label;
+	}
+
 	function refTitle(ref: ResolvedRef): string {
 		if (!ref.found)
 			return ref.kind === 'wiki'
@@ -375,7 +385,7 @@
      source span) so selection capture can map DOM positions back to UTF-16
      content offsets. Text runs get a style-free wrapper span for the same
      reason — inline and inert inside the pre-wrap. -->
-{#snippet atom(seg: ContentSegment)}{#if seg.type === 'ref'}{#if seg.ref.kind === 'embed' || seg.ref.kind === 'quote' || seg.ref.kind === 'slot'}<span data-src-start={seg.srcStart} data-src-end={seg.srcEnd}><EmbedCard ref={seg.ref} onopen={openRef} {resolution} /></span>{:else}<button class="nd-ref nd-ref--{seg.ref.kind} {styleClass(seg.styles) ?? ''}" class:nd-unresolved={!seg.ref.found} class:nd-backfilling={backfilling && !seg.ref.found} data-src-start={seg.srcStart} data-src-end={seg.srcEnd} onclick={(e) => openRef(seg.ref, e)} onmouseenter={(e) => showPreview(e, seg.ref)} onmouseleave={hidePreview} onfocus={(e) => showPreview(e, seg.ref)} onblur={hidePreview} disabled={!seg.ref.coord && !(seg.ref.event_kind === 0 && seg.ref.author_pubkey) && !seg.ref.event_id && seg.ref.kind !== 'wiki'} title={refTitle(seg.ref)}>{seg.ref.kind === 'mention' ? '@' : ''}{seg.ref.label}</button>{/if}{:else if seg.type === 'token'}{#if seg.kind === 'wiki'}<button class="nd-token nd-token--wiki nd-token--live {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="wiki: {seg.target} — resolving… click to search" onclick={() => app.openSearchFor(`k:30818 d:${seg.target}`, seg.target)}>{seg.display || seg.target}</button>{:else}<span class="nd-token nd-token--{seg.kind} {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="{seg.kind}: {seg.target} — resolving…">{seg.display || seg.target}</span>{/if}{:else if seg.type === 'text'}{@const fn = fnAt.get(seg.srcStart)}{#if fn}<button class="rd-fn" data-src-start={fn.start} data-src-end={fn.end} aria-label="Footnote {fn.n}" aria-expanded={fnOpen?.fn.start === fn.start} onclick={(e) => toggleFootnote(e, fn)}>{fn.n}</button>{/if}{@const lk = links.length ? linkAt(links, seg.srcStart) : undefined}{#if lk}<a class={styleClass(seg.styles)} data-src-start={seg.srcStart} href={lk.href} target="_blank" rel="noopener noreferrer" title={lk.href}>{seg.text}</a>{:else}<!-- svelte-ignore a11y_no_noninteractive_tabindex --><span class={styleClass(seg.styles)} data-src-start={seg.srcStart} data-anchor-id={localAnchors.length ? anchorIdsIn(localAnchors, seg.srcStart, seg.srcEnd) : undefined} role={seg.styles?.includes('xref') ? 'link' : undefined} tabindex={seg.styles?.includes('xref') ? 0 : undefined}>{seg.text}</span>{/if}{@const im = imageAt.get(seg.srcEnd)}{#if im}{@render image(im)}{/if}{/if}{/snippet}
+{#snippet atom(seg: ContentSegment)}{#if seg.type === 'ref'}{#if seg.ref.kind === 'embed' || seg.ref.kind === 'quote' || seg.ref.kind === 'slot'}<span data-src-start={seg.srcStart} data-src-end={seg.srcEnd}><EmbedCard ref={seg.ref} onopen={openRef} {resolution} /></span>{:else}<button class="nd-ref nd-ref--{seg.ref.kind} {styleClass(seg.styles) ?? ''}" class:nd-unresolved={!seg.ref.found} class:nd-backfilling={backfilling && !seg.ref.found} data-src-start={seg.srcStart} data-src-end={seg.srcEnd} onclick={(e) => openRef(seg.ref, e)} onmouseenter={(e) => showPreview(e, seg.ref)} onmouseleave={hidePreview} onfocus={(e) => showPreview(e, seg.ref)} onblur={hidePreview} disabled={!seg.ref.coord && !(seg.ref.event_kind === 0 && seg.ref.author_pubkey) && !seg.ref.event_id && seg.ref.kind !== 'wiki'} title={refTitle(seg.ref)}>{seg.ref.kind === 'mention' ? '@' + mentionLabel(seg.ref) : seg.ref.label}</button>{/if}{:else if seg.type === 'token'}{#if seg.kind === 'wiki'}<button class="nd-token nd-token--wiki nd-token--live {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="wiki: {seg.target} — resolving… click to search" onclick={() => app.openSearchFor(`k:30818 d:${seg.target}`, seg.target)}>{seg.display || seg.target}</button>{:else}<span class="nd-token nd-token--{seg.kind} {styleClass(seg.styles) ?? ''}" data-src-start={seg.srcStart} data-src-end={seg.srcEnd} title="{seg.kind}: {seg.target} — resolving…">{seg.display || seg.target}</span>{/if}{:else if seg.type === 'text'}{@const fn = fnAt.get(seg.srcStart)}{#if fn}<button class="rd-fn" data-src-start={fn.start} data-src-end={fn.end} aria-label="Footnote {fn.n}" aria-expanded={fnOpen?.fn.start === fn.start} onclick={(e) => toggleFootnote(e, fn)}>{fn.n}</button>{/if}{@const lk = links.length ? linkAt(links, seg.srcStart) : undefined}{#if lk}<a class={styleClass(seg.styles)} data-src-start={seg.srcStart} href={lk.href} target="_blank" rel="noopener noreferrer" title={lk.href}>{seg.text}</a>{:else}<!-- svelte-ignore a11y_no_noninteractive_tabindex --><span class={styleClass(seg.styles)} data-src-start={seg.srcStart} data-anchor-id={localAnchors.length ? anchorIdsIn(localAnchors, seg.srcStart, seg.srcEnd) : undefined} role={seg.styles?.includes('xref') ? 'link' : undefined} tabindex={seg.styles?.includes('xref') ? 0 : undefined}>{seg.text}</span>{/if}{@const im = imageAt.get(seg.srcEnd)}{#if im}{@render image(im)}{/if}{/if}{/snippet}
 <!-- An image after its source run: inline when its host is on the auto-load
      list (or it was shown once this session), else a show / always control.
      A zero-width atomic stamp, so selection capture never counts it. -->

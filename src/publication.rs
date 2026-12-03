@@ -2737,6 +2737,7 @@ impl<'a> PublicationEngine<'a> {
             coord: None,
             author: author.map(str::to_string),
             siblings: draft_siblings.to_vec(),
+            kind: None,
         };
         self.resolve_refs_batch(vec![item], policy, relays, mode_confirm)
             .await
@@ -2782,7 +2783,13 @@ impl<'a> PublicationEngine<'a> {
         }
         let mut parsed: Vec<ParsedItem> = Vec::new();
         for item in items {
-            let refs = nostrdown::parse(&item.content);
+            let kind = item.kind.or_else(|| {
+                item.coord
+                    .as_deref()
+                    .and_then(|c| c.split(':').next())
+                    .and_then(|k| k.parse().ok())
+            });
+            let refs = nostrdown::parse_with(&item.content, nostrdown::RefSyntax::for_kind(kind));
             if refs.is_empty() {
                 out.insert(item.key.clone(), Vec::new());
             } else {
@@ -3546,6 +3553,10 @@ pub struct ResolveItem {
     pub author: Option<String>,
     /// Inline draft sections (composer preview) — see [`DraftSibling`].
     pub siblings: Vec<DraftSibling>,
+    /// The kind of the event this content belongs to — picks the reference
+    /// syntax ([`crate::nostrdown::RefSyntax::for_kind`]). Absent → the
+    /// kind of `coord`, else documents' (nostrdown + NIP-27).
+    pub kind: Option<u32>,
 }
 
 /// Build the sibling index for a loaded publication tree — every section and

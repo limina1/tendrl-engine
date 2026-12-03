@@ -3258,11 +3258,12 @@ function _createAppState() {
 		openDocument(kind, pubkey, d_tag, short);
 	}
 
-	/** Long-form kinds read in the publication reader, as a one-section
-	 *  document — the same tools sheet (highlight / annotate modes,
-	 *  highlights drawer with who highlighted, comments, broadcast) and the
-	 *  same buffer identity (`reader:kind:pubkey:d`) the feed opens. */
-	const READER_LONGFORM_KINDS = new Set([30023, 30818, 30817]);
+	/** Long-form kinds — and a lone 30041 section — read in the publication
+	 *  reader, as a one-section document: the same toolbar and tools sheet
+	 *  (highlight / annotate modes, highlights drawer with who highlighted,
+	 *  comments, broadcast) and the same buffer identity
+	 *  (`reader:kind:pubkey:d`) the feed opens. */
+	const READER_LONGFORM_KINDS = new Set([30041, 30023, 30818, 30817]);
 
 	/** Open an addressable that isn't a 30040: long-form in the reader,
 	 *  anything else in the slim doc view. `marker` is a `highlight=…` /

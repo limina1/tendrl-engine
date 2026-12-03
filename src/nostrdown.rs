@@ -563,6 +563,92 @@ pub fn parse(content: &str) -> Vec<NostrdownRef> {
     refs
 }
 
+/// Which reference syntaxes a piece of content is read with, decided by the
+/// kind of the event it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefSyntax {
+    /// The nostrdown `{{ }}` / `[[ ]]` layer **and** NIP-27 `nostr:npub1…` /
+    /// `nostr:nprofile1…` mentions — documents (30041 sections and the rest).
+    Nostrdown,
+    /// NIP-27 `nostr:npub1…` / `nostr:nprofile1…` mentions only — social kinds
+    /// (kind-1 notes, kind-1111 comments) carry no nostrdown, so a literal
+    /// `{{…}}` in them stays text.
+    Nip27,
+}
+
+impl RefSyntax {
+    /// The syntax a kind's content is read with: 1 / 1111 → NIP-27 only;
+    /// anything else (or unknown) → nostrdown + NIP-27.
+    pub fn for_kind(kind: Option<u32>) -> Self {
+        match kind {
+            Some(1) | Some(1111) => RefSyntax::Nip27,
+            _ => RefSyntax::Nostrdown,
+        }
+    }
+}
+
+/// Every NIP-27 profile mention — `nostr:npub1…` / `nostr:nprofile1…` (the
+/// `nostr:` prefix is required; a bare npub is not a mention) — as a
+/// [`RefKind::Mention`] spanning the whole URI. Only entities that decode are
+/// kept, so a truncated or mistyped npub stays text. Pure.
+pub fn nip27_mentions(content: &str) -> Vec<NostrdownRef> {
+    let bytes = content.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 6 <= bytes.len() {
+        if !bytes[i..i + 6].eq_ignore_ascii_case(b"nostr:") {
+            i += 1;
+            continue;
+        }
+        // The entity runs over bech32's alphabet (ASCII alphanumerics).
+        let ent_start = i + 6;
+        let mut end = ent_start;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let entity = &content[ent_start..end];
+        let is_profile = matches!(
+            crate::nip19::decode(entity),
+            Ok(crate::nip19::Decoded::Npub { .. } | crate::nip19::Decoded::Nprofile { .. })
+        );
+        if is_profile {
+            out.push(NostrdownRef {
+                kind: RefKind::Mention,
+                target: entity.to_ascii_lowercase(),
+                raw_target: content[i..end].to_string(),
+                is_entity: true,
+                display: None,
+                start: i,
+                end,
+            });
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The references in `content` read with `syntax`, in source order: for
+/// [`RefSyntax::Nostrdown`] the `{{ }}` / `[[ ]]` tokens plus any NIP-27
+/// mention outside them (a `nostr:npub…` written inside a token belongs to
+/// the token); for [`RefSyntax::Nip27`] the mentions alone.
+pub fn parse_with(content: &str, syntax: RefSyntax) -> Vec<NostrdownRef> {
+    let mentions = nip27_mentions(content);
+    if syntax == RefSyntax::Nip27 {
+        return mentions;
+    }
+    let mut refs = parse(content);
+    if mentions.is_empty() {
+        return refs;
+    }
+    let outside: Vec<NostrdownRef> = mentions
+        .into_iter()
+        .filter(|m| !refs.iter().any(|r| m.start < r.end && r.start < m.end))
+        .collect();
+    refs.extend(outside);
+    refs.sort_by_key(|r| r.start);
+    refs
+}
+
 /// Derive the resolution/reference tags a composed event should carry for the
 /// `{{ }}` references in its content — the "tag resolution pattern". So the
 /// event self-describes its references and other clients can resolve them.
@@ -1136,6 +1222,37 @@ mod tests {
         assert!(r.is_entity);
         assert_eq!(r.target, "nevent1qqs0abcdef");
         assert_eq!(r.display.as_deref(), Some("the linked event"));
+    }
+
+    #[test]
+    fn nip27_mentions_need_the_prefix_and_a_valid_profile_entity() {
+        let pk = "a".repeat(64);
+        let npub = crate::nip19::encode_npub(&pk).unwrap();
+        let text = format!("cc nostr:{npub}, and bare {npub} and nostr:npub1short nostr:note1xyz");
+        let ms = nip27_mentions(&text);
+        assert_eq!(ms.len(), 1);
+        let m = &ms[0];
+        assert_eq!(m.kind, RefKind::Mention);
+        assert_eq!(m.target, npub);
+        assert_eq!(&text[m.start..m.end], format!("nostr:{npub}"));
+    }
+
+    #[test]
+    fn parse_with_follows_the_kind() {
+        let pk = "b".repeat(64);
+        let npub = crate::nip19::encode_npub(&pk).unwrap();
+        let text = format!("{{{{@{npub}}}}} and nostr:{npub} and {{{{embed:nostr:{npub}}}}}");
+        // Documents: the token mention, the NIP-27 one, the embed — the
+        // `nostr:` inside the embed token is the token's, not a second mention.
+        let doc = parse_with(&text, RefSyntax::for_kind(Some(30041)));
+        let kinds: Vec<RefKind> = doc.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, vec![RefKind::Mention, RefKind::Mention, RefKind::Embed]);
+        // Comments: NIP-27 only — the `{{@…}}` stays text; the embed's inner
+        // `nostr:npub` still reads as a mention (no token claims it).
+        let comment = parse_with(&text, RefSyntax::for_kind(Some(1111)));
+        assert_eq!(comment.len(), 2);
+        assert!(comment.iter().all(|r| r.kind == RefKind::Mention));
+        assert!(!text[comment[0].start..comment[0].end].starts_with("{{"));
     }
 
     #[test]

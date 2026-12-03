@@ -6,7 +6,7 @@
 	import { getAppState } from '$lib/state.svelte';
 	import { identityCanSign } from '$lib/identity/signer';
 	import ReplyBox from './ReplyBox.svelte';
-	import RichContent from './RichContent.svelte';
+	import EventContent from './EventContent.svelte';
 
 	let {
 		nodes,
@@ -104,8 +104,13 @@
 			<span class="ct-time" title={new Date(node.event.created_at * 1000).toLocaleString()}>
 				{fmtTime(node.event.created_at)}
 			</span>
+			<span class="ct-spacer"></span>
+			<button
+				class="ct-reply-btn"
+				title="Open this comment's menu"
+				onclick={() => app.getEventForModal(node.event.id)}
+			>menu</button>
 			{#if replyable}
-				<span class="ct-spacer"></span>
 				<button
 					class="ct-reply-btn"
 					class:ct-reply-btn--open={ctl.openId === node.event.id}
@@ -115,7 +120,7 @@
 				>reply</button>
 			{/if}
 		</div>
-		<div class="ct-body"><RichContent content={node.event.content} /></div>
+		<div class="ct-body"><EventContent event={node.event} /></div>
 	</div>
 	{#if replyable && ctl.openId === node.event.id}
 		<ReplyBox
