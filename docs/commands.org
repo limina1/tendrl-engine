@@ -3288,7 +3288,7 @@ curl -s -XPOST $B/network/mode -H "$J" -d '{"mode":"local"}'
 USEC=$(nak key generate); UPK=$(nak key public $USEC); OSEC=$(nak key generate)
 curl -s -XPOST $B/identity/login -H "$J" -d "{\"ncryptsec\":\"$(nak key encrypt $USEC pw < /dev/null)\"}"
 curl -s -XPOST $B/identity/unlock -H "$J" -d '{"password":"pw"}'
-# fixture: own 30040 + 230 sections (> 50 → bulk; > 100 → chunked kind-5s) + one foreign highlight
+# fixture: own 30040 + 230 sections (> 50 → bulk; batched kind-5s) + one foreign highlight
 ev(){ nak event "$@" < /dev/null; }; : > fx.jsonl; args=()
 for i in $(seq 1 230); do ev --sec $USEC -k 30041 -d s$i -t title=S$i -t m=text/markdown -c "section $i" >> fx.jsonl; args+=(-t a="30041:$UPK:s$i"); done
 ev --sec $USEC -k 30040 -d kb -t title="Test KB" "${args[@]}" >> fx.jsonl
@@ -3297,14 +3297,16 @@ curl -s -XPOST $B/ingest -H 'content-type: application/x-ndjson' --data-binary @
 # publish set → theforest only
 curl -s -XPOST $B/config/update -H "$J" -d '{"add_relay":{"set":"publish","url":"wss://theforest.nostr1.com"}}'
 curl -s $B/relays | jq -c '{publish:.publish.urls, broadcast:.broadcast.urls}'   # remove anything else
-# API: foreign refused, chunking (231 targets → 4 kind-5s: 100/100/30 + 1)
+# API: foreign refused, batching — tags per kind-5 = the strictest relay's NIP-11 max_event_tags /
+#   max_message_length, else 100 (theforest reports 262200 bytes → 1635 tags → 231 targets in 2 kind-5s);
+#   the result's max_tags + limit_note say which
 MINE=$(curl -s "$B/broadcast/plan?coord=30040:$UPK:kb" | jq -c "[.rows[]|select(.pubkey==\"$UPK\")|.id]")
 # (bulk: this blocks on the confirm — approve via fetch-confirm, see "Driving the Confirm-mode intent flow")
 curl -s -XPOST $B/broadcast/delete -H "$J" -d "{\"ids\":$MINE,\"relays\":[\"wss://theforest.nostr1.com\"]}"
 curl -s -XPOST $B/network/publish-cancel -H "$J" -d '{"operation_id":"op-…"}'   # {"cancelled":true|false}
 curl -s -XPOST $B/config/update -H "$J" -d '{"add_relay":{"set":"bulk","url":"wss://theforest.nostr1.com"}}'   # bulk-trust: >50 to it no longer asks (remove_relay undoes)
 # GUI (chromium --headless=new --remote-debugging-port=9333 --user-data-dir=<prof> about:blank)
-node scripts/verify/broadcast-bulk.mjs --port 3131 --search k:30040   # 29 checks
+node scripts/verify/broadcast-bulk.mjs --port 3131 --search k:30040   # 30 checks
 #+end_src
 
 * Feed kinds + long-form reader (feat/longform-tools-kinds)

@@ -117,10 +117,11 @@ const own = rows - foreignDisabled;
 check('delete-summary', new RegExp(`^delete ${own} events → 1 relay$`).test(await text('.bk-count')), await text('.bk-count'));
 await shot('delete-armed');
 await clickJs(`document.querySelector('.bk-go')`);
-check('delete-bulk-confirm', await waitFor('.rf-bulk', 30, 200) && /send deletion requests for/.test(await text('.rf-bulk')), await text('.rf-bulk'));
+check('delete-bulk-confirm', await waitFor('.rf-bulk', 30, 200) && new RegExp(`Are you sure you want to send \\d+ deletion events to request deletions for ${own} events on 1 relay\\?`).test(await text('.rf-bulk')), await text('.rf-bulk'));
+check('delete-limit-note', /≤ \d+ tags per deletion event — (default 100|.* reports max)/.test(await text('.rf-bulk-note')), await text('.rf-bulk-note'));
 await shot('delete-confirm');
 await clickJs(`document.querySelector('.rf-action--primary')`);
-check('delete-result', await waitFor('.bk-result li', 120, 250) && /rejected|accepted/.test(await text('.bk-result')) && !/stopped/.test(await text('.bk-result')), await text('.bk-result'));
+check('delete-result', await waitFor('.bk-result li', 120, 250) && /rejected|accepted/.test(await text('.bk-result')) && !/stopped/.test(await text('.bk-result')) && /deletion events for \d+ events · ≤ \d+ tags each/.test(await text('.bk-result')), await text('.bk-result'));
 await shot('delete-done');
 
 // 5. Event menu → Delete… opens the picker already in delete mode, nothing ticked.

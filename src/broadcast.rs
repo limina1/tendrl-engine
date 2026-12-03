@@ -168,16 +168,86 @@ pub fn deleted_targets(events: &[Value]) -> HashSet<String> {
 /// Targets per kind-5. A whole knowledge base is hundreds of events; one
 /// deletion per chunk keeps each under relay size caps (~100 × e + a tags
 /// ≈ 20 KB) without asking the signer for hundreds of signatures.
-pub const DELETE_CHUNK: usize = 100;
+/// Tags per deletion request when a relay reports no limit (NIP-11
+/// `limitation.max_event_tags`).
+pub const DEFAULT_DELETE_TAGS: usize = 100;
+
+/// Rough bytes one deletion tag costs on the wire (an `a` coordinate with
+/// a long `d` included) — turns a reported `max_message_length` into tags.
+const BYTES_PER_TAG: usize = 160;
+
+/// The tag ceiling for one deletion request sent to all `relays`: each
+/// relay's NIP-11 `max_event_tags` (or `DEFAULT_DELETE_TAGS` when it
+/// reports none), narrowed by its `max_message_length`; the lowest wins.
+/// `limits`: per relay, its `limitation` object (`{}` when its NIP-11
+/// has none), or `None` when its NIP-11 could not be read.
+pub fn deletion_tag_limit(limits: &[(String, Option<Value>)]) -> (usize, String) {
+    let mut best: Option<(usize, String)> = None;
+    let mut unreported: Vec<&str> = Vec::new();
+    let mut unreadable: Vec<&str> = Vec::new();
+    for (url, lim) in limits {
+        let get = |k: &str| {
+            lim.as_ref()
+                .and_then(|l| l.get(k))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+        };
+        let short = url.trim_start_matches("wss://").trim_start_matches("ws://");
+        let (mut n, mut why) = match get("max_event_tags") {
+            Some(t) => (t, format!("{short} reports max {t} tags")),
+            None => {
+                if lim.is_some() {
+                    unreported.push(short);
+                } else {
+                    unreadable.push(short);
+                }
+                (DEFAULT_DELETE_TAGS, String::new())
+            }
+        };
+        if let Some(bytes) = get("max_message_length") {
+            let by_size = bytes.saturating_sub(512) / BYTES_PER_TAG;
+            if by_size < n {
+                n = by_size;
+                why = format!("{short} reports max {bytes}-byte messages");
+            }
+        }
+        if !why.is_empty() && best.as_ref().map_or(true, |(b, _)| n < *b) {
+            best = Some((n, why));
+        }
+    }
+    let default_note = || {
+        let mut why = Vec::new();
+        if !unreported.is_empty() {
+            why.push(format!(
+                "{} report{} no tag limit",
+                unreported.join(", "),
+                if unreported.len() == 1 { "s" } else { "" }
+            ));
+        }
+        if !unreadable.is_empty() {
+            why.push(format!("no NIP-11 from {}", unreadable.join(", ")));
+        }
+        format!("default {DEFAULT_DELETE_TAGS} — {}", why.join("; "))
+    };
+    let all_reported = unreported.is_empty() && unreadable.is_empty();
+    let (n, note) = match best {
+        Some((n, why)) if all_reported || n <= DEFAULT_DELETE_TAGS => (n, why),
+        _ => (DEFAULT_DELETE_TAGS, default_note()),
+    };
+    // Room for the `k` tag and one target's `e` + `a`.
+    (n.max(3), note)
+}
 
 /// NIP-09 deletion requests for `targets` (all the signer's own): grouped
-/// by kind so each carries an exact `k`, chunked by `DELETE_CHUNK`. Each
-/// target gets an `e` tag; an addressable one also its `a` coordinate, so
-/// relays drop every version up to the deletion's `created_at`.
+/// by kind so each carries an exact `k`, batched so no request carries
+/// more than `max_tags` tags (`deletion_tag_limit`). Each target gets an
+/// `e` tag; an addressable one also its `a` coordinate, so relays drop
+/// every version up to the deletion's `created_at`.
 pub fn deletion_templates(
     targets: &[Value],
     reason: &str,
     created_at: i64,
+    max_tags: usize,
 ) -> Vec<crate::signing::EventTemplate> {
     let mut by_kind: Vec<(u64, Vec<&Value>)> = Vec::new();
     for ev in targets {
@@ -189,7 +259,9 @@ pub fn deletion_templates(
     }
     let mut out = Vec::new();
     for (kind, evs) in by_kind {
-        for chunk in evs.chunks(DELETE_CHUNK) {
+        let per_target = if (30000..40000).contains(&kind) { 2 } else { 1 };
+        let chunk_size = (max_tags.saturating_sub(1) / per_target).max(1);
+        for chunk in evs.chunks(chunk_size) {
             let mut tags: Vec<Vec<String>> = Vec::new();
             for ev in chunk {
                 tags.push(vec!["e".into(), str_of(ev, "id").to_string()]);
@@ -683,10 +755,40 @@ pub mod handlers {
             )));
         }
 
+        // The permit covers the NIP-11 reads below too (local mode).
+        let _permit = crate::relay::permit(&relays);
+        // Batch to the strictest relay's reported tag limit (NIP-11), 100
+        // where a relay reports none. Planned on the picked set before the
+        // ask; the ask can only narrow it, which never tightens the limit.
+        let mut limits = Vec::with_capacity(relays.len());
+        for url in &relays {
+            // Loaded without a `limitation` = reports none ({}); unreadable = None.
+            let lim = match engine.nip11_cache().get_settled(url).await {
+                crate::nip11::Nip11Status::Loaded { doc, .. } => {
+                    Some(doc.limitation.unwrap_or_else(|| json!({})))
+                }
+                _ => None,
+            };
+            limits.push((url.clone(), lim));
+        }
+        let (max_tags, limit_note) = deletion_tag_limit(&limits);
+        let templates = deletion_templates(
+            &targets,
+            body.reason.as_deref().unwrap_or(""),
+            crate::api::unix_now_i64(),
+            max_tags,
+        );
+        let plan = crate::network::DeletionPlan {
+            requests: templates.len(),
+            targets: targets.len(),
+            max_tags,
+            limit_note,
+        };
+
         // Ask (bulk) before anything is signed: the intent lists the
         // targets — what the deletion requests will name.
-        let _permit = crate::relay::permit(&relays);
-        let manifest = crate::network::PublishManifest::from_events(targets.iter());
+        let mut manifest = crate::network::PublishManifest::from_events(targets.iter());
+        manifest.deletion = Some(plan.clone());
         let target_ids: Vec<String> = targets
             .iter()
             .map(|e| str_of(e, "id").to_string())
@@ -695,7 +797,8 @@ pub mod handlers {
             .network()
             .begin_publish_operation_approved(
                 format!(
-                    "Delete — deletion requests for {} event(s) to {} relay(s)",
+                    "Delete — {} deletion request(s) for {} event(s) to {} relay(s)",
+                    plan.requests,
                     targets.len(),
                     relays.len()
                 ),
@@ -714,11 +817,6 @@ pub mod handlers {
             ));
         }
 
-        let templates = deletion_templates(
-            &targets,
-            body.reason.as_deref().unwrap_or(""),
-            crate::api::unix_now_i64(),
-        );
         let mut signed: Vec<Value> = Vec::with_capacity(templates.len());
         for mut t in templates {
             if op.is_cancelled() {
@@ -776,6 +874,8 @@ pub mod handlers {
         Ok(Json(json!({
             "targets": targets.len(),
             "deletions": signed.len(),
+            "max_tags": plan.max_tags,
+            "limit_note": plan.limit_note,
             "relays": per_relay,
         })))
     }
@@ -822,18 +922,22 @@ mod tests {
     #[test]
     fn deletion_templates_group_by_kind_chunk_and_address() {
         let pk = "aa";
-        let mut evs = vec![ev("x1", 30040, pk, vec![vec!["d", "root"]])];
-        for i in 0..(DELETE_CHUNK + 5) {
+        let mut evs = vec![ev("root", 30040, pk, vec![vec!["d", "root"]])];
+        // 30041 is addressable: e + a per target → 49 targets under 100 tags.
+        for i in 0..54 {
             let d = format!("s{i}");
             evs.push(ev(&format!("s{i}"), 30041, pk, vec![vec!["d", d.as_str()]]));
         }
-        evs.push(ev("h1", 9802, pk, vec![]));
-        let ts = deletion_templates(&evs, "gone", 7);
-        // 30040 ×1, 30041 ×2 chunks, 9802 ×1
-        assert_eq!(ts.len(), 4);
+        for i in 0..104 {
+            evs.push(ev(&format!("h{i}"), 9802, pk, vec![]));
+        }
+        let ts = deletion_templates(&evs, "gone", 7, DEFAULT_DELETE_TAGS);
+        // 30040 ×1, 30041 ×2 (49 + 5), 9802 ×2 (99 + 5)
+        assert_eq!(ts.len(), 5);
         assert!(ts
             .iter()
             .all(|t| t.kind == 5 && t.content == "gone" && t.created_at == 7));
+        assert!(ts.iter().all(|t| t.tags.len() <= DEFAULT_DELETE_TAGS));
         let k = |t: &crate::signing::EventTemplate| {
             t.tags
                 .iter()
@@ -845,13 +949,54 @@ mod tests {
         assert!(ts[0]
             .tags
             .contains(&vec!["a".to_string(), "30040:aa:root".to_string()]));
-        assert_eq!(
-            ts[1].tags.iter().filter(|x| x[0] == "e").count(),
-            DELETE_CHUNK
-        );
+        assert_eq!(ts[1].tags.iter().filter(|x| x[0] == "e").count(), 49);
+        assert_eq!(ts[1].tags.iter().filter(|x| x[0] == "a").count(), 49);
         assert_eq!(ts[2].tags.iter().filter(|x| x[0] == "e").count(), 5);
         assert_eq!(k(&ts[3]), "9802");
+        assert_eq!(ts[3].tags.iter().filter(|x| x[0] == "e").count(), 99);
         assert!(!ts[3].tags.iter().any(|x| x[0] == "a"));
+        // A larger reported limit packs more per request.
+        assert_eq!(deletion_templates(&evs, "", 7, 1000).len(), 3);
+    }
+
+    #[test]
+    fn deletion_tag_limit_uses_reports_else_100() {
+        let none = |u: &str| (u.to_string(), None);
+        let lim = |u: &str, v: Value| (u.to_string(), Some(v));
+        let (n, note) = deletion_tag_limit(&[none("wss://a")]);
+        assert_eq!(n, DEFAULT_DELETE_TAGS);
+        assert!(
+            note.contains("default 100") && note.contains("no NIP-11 from a"),
+            "{note}"
+        );
+        let (n, note) = deletion_tag_limit(&[lim("wss://a", json!({}))]);
+        assert_eq!(n, DEFAULT_DELETE_TAGS);
+        assert!(note.contains("a reports no tag limit"), "{note}");
+        let (n, note) = deletion_tag_limit(&[lim("wss://a", json!({"max_event_tags": 2000}))]);
+        assert_eq!(n, 2000);
+        assert!(note.contains("reports max 2000 tags"), "{note}");
+        // An unreported relay holds the batch at 100 …
+        let (n, _) = deletion_tag_limit(&[
+            lim("wss://a", json!({"max_event_tags": 2000})),
+            none("wss://b"),
+        ]);
+        assert_eq!(n, DEFAULT_DELETE_TAGS);
+        // … unless a reported one is stricter.
+        let (n, note) = deletion_tag_limit(&[
+            lim("wss://a", json!({"max_event_tags": 40})),
+            none("wss://b"),
+        ]);
+        assert_eq!(
+            (n, note.contains("wss://a") || note.contains("a reports")),
+            (40, true)
+        );
+        // A message-size cap narrows the tag count.
+        let (n, note) = deletion_tag_limit(&[lim(
+            "wss://a",
+            json!({"max_event_tags": 2000, "max_message_length": 16384}),
+        )]);
+        assert_eq!(n, (16384 - 512) / BYTES_PER_TAG);
+        assert!(note.contains("16384-byte"), "{note}");
     }
 
     #[test]

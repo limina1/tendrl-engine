@@ -115,7 +115,12 @@ Engine-level `NetworkMode` toggle and a ring buffer of recent relay fetch activi
   The picker opens with **nothing ticked** (events and relays) and a big
   `N events → M relays` summary; its **delete** mode signs NIP-09 kind-5s
   for the ticked own events (`POST /broadcast/delete`, grouped by kind,
-  ≤100 targets each, `e` + `a` tags) and sends them the same way. The
+  `e` + `a` tags) and sends them the same way. Batch size = the strictest
+  picked relay's NIP-11 `max_event_tags` / `max_message_length`, 100 tags
+  where a relay reports none (`deletion_tag_limit`, read under the send's
+  permit); the plan rides the intent (`PublishManifest.deletion`) so the
+  confirm asks "send K deletion events to request deletions for N events
+  on M relays?" and notes where the limit came from. The
   event menu's **Delete…** (`a d`, own events) opens the picker in delete
   mode rooted at that event (`BroadcastModalState.mode`) — there is no
   one-click delete.

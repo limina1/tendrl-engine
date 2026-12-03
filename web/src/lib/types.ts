@@ -734,6 +734,15 @@ export interface PublishManifest {
 	/** True when >1 index is present — a nested tree. */
 	nested: boolean;
 	entries: PublishEntry[];
+	/** Set when `entries` are deletion targets: how many kind-5 requests
+	 *  name them, and the tag limit that sized the batches. */
+	deletion?: {
+		requests: number;
+		targets: number;
+		max_tags: number;
+		/** Where max_tags came from ("… reports max N tags" / "default 100 — … report no limit"). */
+		limit_note: string;
+	};
 }
 
 /** Events streamed from the engine over /api/v1/network/fetch-events. */

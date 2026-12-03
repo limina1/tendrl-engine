@@ -4472,8 +4472,12 @@ export function broadcastSelected(
 export interface BroadcastDeleteResult {
 	/** Events the deletion requests name. */
 	targets: number;
-	/** Kind-5 events signed (one per kind, ≤100 targets each). */
+	/** Kind-5 events signed (one kind each, ≤ max_tags tags each). */
 	deletions: number;
+	/** Tag ceiling per deletion event: the strictest relay's NIP-11 report, else 100. */
+	max_tags: number;
+	/** Where max_tags came from. */
+	limit_note: string;
 	relays: { relay: string; accepted: number; rejected: number; message: string | null }[];
 }
 

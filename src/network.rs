@@ -1103,6 +1103,22 @@ pub struct PublishManifest {
     pub nested: bool,
     /// One row per event, for the modal's collapsible list.
     pub entries: Vec<PublishEntry>,
+    /// Set when the events listed are deletion *targets*: how many kind-5
+    /// requests will name them, and the tag limit that sized the batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion: Option<DeletionPlan>,
+}
+
+/// How a delete is batched (`broadcast::deletion_templates`): `requests`
+/// kind-5 events naming `targets` events, at most `max_tags` tags each.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeletionPlan {
+    pub requests: usize,
+    pub targets: usize,
+    pub max_tags: usize,
+    /// Where `max_tags` came from, for display ("theforest reports 2000",
+    /// "default — no relay reports a limit").
+    pub limit_note: String,
 }
 
 impl PublishManifest {

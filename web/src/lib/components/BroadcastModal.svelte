@@ -179,7 +179,7 @@
 				result = r;
 				const ok = r.relays.filter((x) => x.accepted === r.deletions).length;
 				app.pushToast(
-					`Deletion requests for ${r.targets} event(s) accepted by ${ok} of ${r.relays.length} relay(s)`,
+					`${r.deletions} deletion event(s) for ${r.targets} event(s) accepted by ${ok} of ${r.relays.length} relay(s)`,
 					ok === r.relays.length ? 'success' : 'info',
 					4500
 				);
@@ -367,6 +367,12 @@
 									rejected{#if r.message} — {r.message}{/if}{/if}
 							</li>
 						{/each}
+						{#if 'max_tags' in result}
+							<li class="bk-note">
+								{result.deletions} deletion event{result.deletions === 1 ? '' : 's'} for {result.targets}
+								events · ≤ {result.max_tags} tags each — {result.limit_note}
+							</li>
+						{/if}
 					</ul>
 				{/if}
 				{#if sendErr}<div class="bk-err">{sendErr}</div>{/if}
@@ -723,6 +729,9 @@
 		margin: 0;
 		padding: 0;
 		color: var(--green);
+	}
+	.bk-result .bk-note {
+		color: var(--base7);
 	}
 	.bk-result .bk-bad {
 		color: var(--yellow);

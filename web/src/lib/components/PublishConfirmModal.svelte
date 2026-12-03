@@ -172,6 +172,7 @@
 	}
 
 	const eventCount = $derived(manifest?.total ?? intent.event_ids.length);
+	const deletion = $derived(manifest?.deletion ?? null);
 	const verb = $derived(
 		isDelete
 			? 'send deletion requests for'
@@ -206,9 +207,20 @@
 
 		{#if intent.bulk}
 			<div class="rf-bulk" role="alert">
-				<strong class="rf-bulk-ask">Are you sure</strong> you want to {verb}
-				<strong class="rf-bulk-events">{eventCount} event{plural(eventCount)}</strong> to
-				<strong class="rf-bulk-to">{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+				{#if deletion}
+					<strong class="rf-bulk-ask">Are you sure</strong> you want to send
+					<strong class="rf-bulk-events">{deletion.requests} deletion event{plural(deletion.requests)}</strong>
+					to request deletions for
+					<strong class="rf-bulk-targets">{deletion.targets} event{plural(deletion.targets)}</strong> on
+					<strong class="rf-bulk-to">{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+					<div class="rf-bulk-note">
+						≤ {deletion.max_tags} tags per deletion event — {deletion.limit_note}
+					</div>
+				{:else}
+					<strong class="rf-bulk-ask">Are you sure</strong> you want to {verb}
+					<strong class="rf-bulk-events">{eventCount} event{plural(eventCount)}</strong> to
+					<strong class="rf-bulk-to">{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+				{/if}
 				<div class="rf-bulk-relays">
 					{selectedRelays.map((u) => u.replace(/^wss?:\/\//, '')).join(' · ') || 'no relay selected'}
 				</div>
@@ -331,7 +343,11 @@
 					onclick={confirm}
 					disabled={selectedRelays.length === 0}
 				>
-					{#if intent.bulk}
+					{#if intent.bulk && deletion}
+						Yes, send {deletion.requests} deletion event{plural(deletion.requests)} to {selectedRelays.length} relay{plural(
+							selectedRelays.length
+						)}
+					{:else if intent.bulk}
 						Yes, send {eventCount} event{plural(eventCount)} to {selectedRelays.length} relay{plural(
 							selectedRelays.length
 						)}
@@ -467,6 +483,14 @@
 	}
 	.rf-bulk-to {
 		color: var(--green);
+	}
+	.rf-bulk-targets {
+		color: var(--fg);
+	}
+	.rf-bulk-note {
+		margin-top: 4px;
+		font-size: var(--t-sm);
+		color: var(--base7);
 	}
 	.rf-bulk-relays {
 		margin-top: 4px;

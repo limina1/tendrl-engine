@@ -129,6 +129,28 @@ impl Nip11Cache {
         self.get_inner(url, false).await
     }
 
+    /// `get`, but wait for a fetch it starts (or finds in flight) to
+    /// settle — for a caller that needs the document now, not a render
+    /// that can show "loading". A cached failure is retried once (it may
+    /// predate the caller's relay permit). Bounded by the request timeout.
+    pub async fn get_settled(&self, url: &str) -> Nip11Status {
+        let deadline = Instant::now() + REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut first = matches!(self.peek(url).await, Nip11Status::Failed { .. });
+        loop {
+            let s = if std::mem::take(&mut first) {
+                self.refresh(url).await
+            } else {
+                self.get(url).await
+            };
+            if !matches!(s, Nip11Status::Loading | Nip11Status::Pending)
+                || Instant::now() >= deadline
+            {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Force a re-fetch, ignoring any cached entry (but still
     /// deduplicating against an already in-flight fetch). Backs the
     /// UI's explicit "retry" affordance so a stale `Failed` can be
