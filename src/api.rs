@@ -185,6 +185,32 @@ pub(crate) async fn publish_and_verify(
     let per_relay = loop {
         tokio::select! {
             res = &mut all => break res,
+            // Stopped by the user: dropping `all` drops every relay's
+            // socket work mid-batch. What a relay already took stays there;
+            // the rest is reported as not sent.
+            _ = op.cancelled() => {
+                let done: usize = st.iter().map(|s| s.done).sum();
+                let ok: usize = st.iter().map(|s| s.ok).sum();
+                op.progress(
+                    format!("stopped — {ok}/{total} confirmed before the stop, the rest not sent"),
+                    done,
+                    Some(total),
+                );
+                return relays
+                    .iter()
+                    .flat_map(|relay| {
+                        ids.iter().map(move |id| PublishResult {
+                            relay_url: relay.clone(),
+                            success: false,
+                            message: Some("stopped by you".into()),
+                            event_id: id.clone(),
+                            refusal: None,
+                            authenticated: false,
+                            unconfirmed: false,
+                        })
+                    })
+                    .collect();
+            }
             Some(m) = rx.recv() => {
                 let ri = match m {
                     Msg::Phase(ri, p) => { st[ri].phase = p; ri }
@@ -3531,6 +3557,21 @@ pub struct FetchKillRequest {
     pub id: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PublishCancelRequest {
+    pub operation_id: String,
+}
+
+/// POST /api/v1/network/publish-cancel {operation_id} — stop an in-flight
+/// publish / broadcast. Sends still queued are dropped; events a relay
+/// already accepted stay on it.
+pub async fn network_publish_cancel_handler(
+    State(engine): State<AppState>,
+    Json(req): Json<PublishCancelRequest>,
+) -> Json<Value> {
+    Json(json!({ "cancelled": engine.network().cancel_publish(&req.operation_id) }))
+}
+
 /// POST /api/v1/network/fetch-kill
 ///
 /// Cancel in-flight relay fetches. The cancellation token is selected against
@@ -4248,6 +4289,9 @@ pub async fn relay_config_handler(State(engine): State<AppState>) -> Json<Value>
         "fetch": { "urls": rc.fetch.urls, "kinds": rc.fetch.kinds },
         "broadcast": { "urls": rc.broadcast.urls, "kinds": rc.broadcast.kinds },
         "auth": { "urls": rc.auth.urls, "kinds": rc.auth.kinds },
+        // Bulk-trusted relays: a >50-event send to only these skips the
+        // "are you sure" (set name `bulk` in /config/update).
+        "bulk": { "urls": rc.bulk },
         // Search relays — a per-relay flag like the sets above (set
         // name `search` in /config/update add_relay / remove_relay).
         "search": { "urls": rc.search },
@@ -5468,7 +5512,7 @@ pub struct DiscussionPublishResponse {
     pub broadcast: BroadcastResponse,
 }
 
-fn unix_now_i64() -> i64 {
+pub(crate) fn unix_now_i64() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -7027,7 +7071,7 @@ pub struct BroadcastResult {
 
 /// Map a signing error from the publish path to its HTTP error. Shared by
 /// both publish handlers so they can't drift on identity semantics.
-fn map_publish_sign_error(e: crate::signing::SigningError) -> EngineError {
+pub(crate) fn map_publish_sign_error(e: crate::signing::SigningError) -> EngineError {
     match e {
         crate::signing::SigningError::Locked => {
             EngineError::Locked("Identity is locked — unlock with password first".into())
@@ -7040,7 +7084,7 @@ fn map_publish_sign_error(e: crate::signing::SigningError) -> EngineError {
 }
 
 /// Resolve the active signing pubkey, or the standard "no identity" 401.
-async fn require_active_pubkey(
+pub(crate) async fn require_active_pubkey(
     signing: &crate::signing::SigningController,
 ) -> Result<String, EngineError> {
     signing.active_pubkey().await.ok_or_else(|| {

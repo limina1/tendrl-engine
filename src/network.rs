@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -191,6 +191,13 @@ pub struct NetworkActivity {
     /// Relay overrides for this session (this engine process) — see
     /// [`SessionRelays`].
     session: Mutex<SessionRelays>,
+    /// In-flight publish operations' stop switches, keyed by operation_id
+    /// (`cancel_publish`). An entry lives as long as its `PublishOperation`.
+    publish_cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// Bulk-trusted relays (normalized), mirrored from the relay config
+    /// by the engine on every relay mutation: a bulk publish whose relays
+    /// are all in here skips the "are you sure" (`asks_bulk`).
+    bulk_trusted: Mutex<HashSet<String>>,
 }
 
 impl NetworkActivity {
@@ -208,6 +215,41 @@ impl NetworkActivity {
             events,
             pending: tokio::sync::Mutex::new(HashMap::new()),
             session: Mutex::new(SessionRelays::default()),
+            bulk_trusted: Mutex::new(HashSet::new()),
+            publish_cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A publish operation with its stop switch registered.
+    fn publish_op(
+        self: &std::sync::Arc<Self>,
+        operation_id: String,
+        relays: Vec<String>,
+    ) -> PublishOperation {
+        let token = CancellationToken::new();
+        if let Ok(mut m) = self.publish_cancels.lock() {
+            m.insert(operation_id.clone(), token.clone());
+        }
+        PublishOperation {
+            activity: std::sync::Arc::clone(self),
+            operation_id,
+            relays,
+            token,
+        }
+    }
+
+    /// Stop an in-flight publish: its relay sends drop at once; what a
+    /// relay already took stays there. Returns whether it was live.
+    pub fn cancel_publish(&self, operation_id: &str) -> bool {
+        match self.publish_cancels.lock() {
+            Ok(m) => match m.get(operation_id) {
+                Some(t) => {
+                    t.cancel();
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
         }
     }
 
@@ -601,83 +643,129 @@ impl NetworkActivity {
                 relays: Vec::new(),
                 event_ids,
                 needs_confirmation: false,
+                bulk: false,
                 summary,
                 manifest,
             });
-            return Ok(PublishOperation {
-                activity: std::sync::Arc::clone(self),
-                operation_id,
-                relays: Vec::new(),
-            });
+            return Ok(self.publish_op(operation_id, Vec::new()));
         }
-        let needs_confirmation = !self.is_auto();
+        let bulk = self.asks_bulk(event_ids.len(), &relays);
+        let needs_confirmation = !self.is_auto() || bulk;
         self.emit(FetchEvent::PublishIntent {
             operation_id: operation_id.clone(),
             label,
             relays: relays.clone(),
             event_ids,
             needs_confirmation,
+            bulk,
             summary,
             manifest,
         });
 
         let chosen = if needs_confirmation {
-            let rx = {
-                let (tx, rx) = oneshot::channel();
-                self.pending.lock().await.insert(operation_id.clone(), tx);
-                rx
-            };
-            match tokio::time::timeout(CONFIRM_TIMEOUT, rx).await {
-                Ok(Ok(d)) if d.approved => d.relays.unwrap_or(relays),
-                _ => {
-                    self.pending.lock().await.remove(&operation_id);
-                    self.emit(FetchEvent::Failed {
-                        operation_id,
-                        error: "cancelled".into(),
-                    });
-                    return Err(FetchCancelled);
-                }
-            }
+            self.await_publish_decision(&operation_id, relays).await?
         } else {
             relays
         };
 
-        Ok(PublishOperation {
-            activity: std::sync::Arc::clone(self),
-            operation_id,
-            relays: chosen,
-        })
+        Ok(self.publish_op(operation_id, chosen))
+    }
+
+    /// Park until the UI decides a publish intent: the approved relay set,
+    /// or `FetchCancelled` (declined / timed out — a `Failed` is emitted).
+    async fn await_publish_decision(
+        &self,
+        operation_id: &str,
+        relays: Vec<String>,
+    ) -> std::result::Result<Vec<String>, FetchCancelled> {
+        let rx = {
+            let (tx, rx) = oneshot::channel();
+            self.pending
+                .lock()
+                .await
+                .insert(operation_id.to_string(), tx);
+            rx
+        };
+        match tokio::time::timeout(CONFIRM_TIMEOUT, rx).await {
+            Ok(Ok(d)) if d.approved => Ok(d.relays.unwrap_or(relays)),
+            _ => {
+                self.pending.lock().await.remove(operation_id);
+                self.emit(FetchEvent::Failed {
+                    operation_id: operation_id.to_string(),
+                    error: "cancelled".into(),
+                });
+                Err(FetchCancelled)
+            }
+        }
     }
 }
 
 impl NetworkActivity {
+    /// Replace the bulk-trusted relay set (`RelaySets::bulk`).
+    pub fn set_bulk_trusted(&self, urls: &[String]) {
+        let set = urls
+            .iter()
+            .map(|u| crate::relay_url::normalize_relay_url(u))
+            .filter(|u| !u.is_empty())
+            .collect();
+        *self.bulk_trusted.lock().unwrap() = set;
+    }
+
+    /// Does a publish of `event_count` events to `relays` need the bulk
+    /// "are you sure"? Yes past `BULK_CONFIRM_EVENTS`, unless every relay
+    /// is bulk-trusted (the user said "yes, and don't ask for these").
+    pub fn asks_bulk(&self, event_count: usize, relays: &[String]) -> bool {
+        if !is_bulk(event_count) {
+            return false;
+        }
+        let trusted = self.bulk_trusted.lock().unwrap();
+        relays.is_empty()
+            || !relays
+                .iter()
+                .all(|r| trusted.contains(&crate::relay_url::normalize_relay_url(r)))
+    }
+
     /// Open a publish operation the user already approved in a dedicated
-    /// picker (the broadcast modal): never gated, in any mode — the
-    /// picker *is* the confirmation. The caller holds a
-    /// [`crate::relay::RelayPermit`] for `relays` while it publishes.
-    pub fn begin_publish_operation_approved(
+    /// picker (the broadcast modal): not mode-gated — the picker *is* the
+    /// confirmation — except a bulk send (`is_bulk`), which still asks
+    /// "are you sure", in any mode; the answer can only narrow `relays`.
+    /// The caller holds a [`crate::relay::RelayPermit`] for `relays`
+    /// while it publishes.
+    ///
+    /// `client_id`: an id the caller minted (`client_operation_id`), so the
+    /// picker can stop its own send without waiting on the SSE stream.
+    pub async fn begin_publish_operation_approved(
         self: &std::sync::Arc<Self>,
         label: String,
         relays: Vec<String>,
         event_ids: Vec<String>,
         summary: Option<RequestSummary>,
         manifest: Option<PublishManifest>,
-    ) -> PublishOperation {
-        let operation_id = next_operation_id();
+        client_id: Option<&str>,
+    ) -> std::result::Result<PublishOperation, FetchCancelled> {
+        let operation_id = client_id
+            .and_then(client_operation_id)
+            .unwrap_or_else(next_operation_id);
+        let bulk = self.asks_bulk(event_ids.len(), &relays);
         self.emit(FetchEvent::PublishIntent {
             operation_id: operation_id.clone(),
             label,
             relays: relays.clone(),
             event_ids,
-            needs_confirmation: false,
+            needs_confirmation: bulk,
+            bulk,
             summary,
             manifest,
         });
-        PublishOperation {
-            activity: std::sync::Arc::clone(self),
-            operation_id,
-            relays,
-        }
+        let chosen = if bulk {
+            let picked = self
+                .await_publish_decision(&operation_id, relays.clone())
+                .await?;
+            relays.into_iter().filter(|r| picked.contains(r)).collect()
+        } else {
+            relays
+        };
+        Ok(self.publish_op(operation_id, chosen))
     }
 }
 
@@ -834,6 +922,24 @@ const FETCH_EVENT_CAP: usize = 256;
 /// How long the engine waits for the UI to answer a confirm intent
 /// before treating the operation as cancelled.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A publish of more than this many events asks first — in every network
+/// mode, the broadcast picker included ("are you sure you want to send N
+/// events to M relays?"). One click once sent an 800-event knowledge base
+/// to every publish relay.
+pub const BULK_CONFIRM_EVENTS: usize = 50;
+
+pub fn is_bulk(event_count: usize) -> bool {
+    event_count > BULK_CONFIRM_EVENTS
+}
+
+/// A caller-minted operation id, namespaced so it can never collide with
+/// the engine's own `op-…` ids: `[A-Za-z0-9-]{8,64}` → `op-client-<id>`.
+pub fn client_operation_id(raw: &str) -> Option<String> {
+    let ok = (8..=64).contains(&raw.len())
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    ok.then(|| format!("op-client-{raw}"))
+}
 
 /// The shape of a user-initiated fetch operation — drives the canned
 /// step description shown to the user before they approve it.
@@ -997,6 +1103,22 @@ pub struct PublishManifest {
     pub nested: bool,
     /// One row per event, for the modal's collapsible list.
     pub entries: Vec<PublishEntry>,
+    /// Set when the events listed are deletion *targets*: how many kind-5
+    /// requests will name them, and the tag limit that sized the batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion: Option<DeletionPlan>,
+}
+
+/// How a delete is batched (`broadcast::deletion_templates`): `requests`
+/// kind-5 events naming `targets` events, at most `max_tags` tags each.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeletionPlan {
+    pub requests: usize,
+    pub targets: usize,
+    pub max_tags: usize,
+    /// Where `max_tags` came from, for display ("theforest reports 2000",
+    /// "default — no relay reports a limit").
+    pub limit_note: String,
 }
 
 impl PublishManifest {
@@ -1541,6 +1663,10 @@ pub enum FetchEvent {
         relays: Vec<String>,
         event_ids: Vec<String>,
         needs_confirmation: bool,
+        /// More than `BULK_CONFIRM_EVENTS` events: the confirm asks "are
+        /// you sure" and wants a click, not Enter.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bulk: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<RequestSummary>,
         /// Plain-language description of what's being published — kinds,
@@ -1757,9 +1883,27 @@ pub struct PublishOperation {
     activity: std::sync::Arc<NetworkActivity>,
     operation_id: String,
     relays: Vec<String>,
+    token: CancellationToken,
+}
+
+impl Drop for PublishOperation {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.activity.publish_cancels.lock() {
+            m.remove(&self.operation_id);
+        }
+    }
 }
 
 impl PublishOperation {
+    /// Resolves once the user stops this publish (`cancel_publish`).
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
     pub fn id(&self) -> &str {
         &self.operation_id
     }
@@ -2125,14 +2269,132 @@ mod tests {
             other => panic!("expected a kept-local intent, got {other:?}"),
         }
         // The broadcast modal's approved publish goes through in local mode.
-        let op = net.begin_publish_operation_approved(
-            "backup".into(),
-            vec!["wss://a".into()],
-            vec!["id".into()],
-            None,
-            None,
-        );
+        let op = net
+            .begin_publish_operation_approved(
+                "backup".into(),
+                vec!["wss://a".into()],
+                vec!["id".into()],
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a small approved publish is never gated");
         assert_eq!(op.relays(), ["wss://a".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_bulk_publish_asks_in_every_mode_and_can_only_narrow() {
+        let ids: Vec<String> = (0..=BULK_CONFIRM_EVENTS)
+            .map(|i| format!("id{i}"))
+            .collect();
+        assert!(is_bulk(ids.len()) && !is_bulk(BULK_CONFIRM_EVENTS));
+        // Approved picker, local mode: still asks; the answer narrows.
+        let net = std::sync::Arc::new(NetworkActivity::new(NetworkMode::Local));
+        let mut rx = net.subscribe_fetch_events();
+        let task = {
+            let (net, ids) = (std::sync::Arc::clone(&net), ids.clone());
+            tokio::spawn(async move {
+                net.begin_publish_operation_approved(
+                    "kb".into(),
+                    vec!["wss://a".into(), "wss://b".into()],
+                    ids,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            })
+        };
+        let op_id = match rx.recv().await {
+            Ok(FetchEvent::PublishIntent {
+                operation_id,
+                needs_confirmation,
+                bulk,
+                ..
+            }) => {
+                assert!(needs_confirmation && bulk);
+                operation_id
+            }
+            other => panic!("expected a bulk intent, got {other:?}"),
+        };
+        net.resolve_confirm(ConfirmDecision {
+            operation_id: op_id,
+            approved: true,
+            relays: Some(vec!["wss://b".into(), "wss://elsewhere".into()]),
+        })
+        .await;
+        let op = task.await.unwrap().expect("approved");
+        assert_eq!(op.relays(), ["wss://b".to_string()]);
+
+        // Auto mode, ordinary publish path: declined = cancelled.
+        let net = std::sync::Arc::new(NetworkActivity::new(NetworkMode::Auto));
+        let mut rx = net.subscribe_fetch_events();
+        let task = {
+            let net = std::sync::Arc::clone(&net);
+            tokio::spawn(async move {
+                net.begin_publish_operation("kb".into(), vec!["wss://a".into()], ids, None, None)
+                    .await
+            })
+        };
+        let op_id = match rx.recv().await {
+            Ok(FetchEvent::PublishIntent {
+                operation_id, bulk, ..
+            }) => {
+                assert!(bulk);
+                operation_id
+            }
+            other => panic!("expected a bulk intent, got {other:?}"),
+        };
+        net.resolve_confirm(ConfirmDecision {
+            operation_id: op_id,
+            approved: false,
+            relays: None,
+        })
+        .await;
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn bulk_trusted_relays_skip_the_ask_only_when_all_are_trusted() {
+        let ids: Vec<String> = (0..=BULK_CONFIRM_EVENTS)
+            .map(|i| format!("id{i}"))
+            .collect();
+        let net = std::sync::Arc::new(NetworkActivity::new(NetworkMode::Auto));
+        net.set_bulk_trusted(&["wss://A/".into()]);
+        assert!(!net.asks_bulk(ids.len(), &["wss://a".into()]));
+        assert!(net.asks_bulk(ids.len(), &["wss://a".into(), "wss://b".into()]));
+        assert!(net.asks_bulk(ids.len(), &[]));
+        assert!(!net.asks_bulk(BULK_CONFIRM_EVENTS, &["wss://b".into()]));
+        // All trusted: the approved path opens without waiting.
+        let op = net
+            .begin_publish_operation_approved(
+                "kb".into(),
+                vec!["wss://a".into()],
+                ids.clone(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("trusted bulk is not gated");
+        assert_eq!(op.relays(), ["wss://a".to_string()]);
+        let op = net
+            .begin_publish_operation("kb".into(), vec!["wss://a".into()], ids, None, None)
+            .await
+            .expect("trusted bulk in auto is not gated");
+        assert_eq!(op.relays(), ["wss://a".to_string()]);
+    }
+
+    #[test]
+    fn cancel_publish_signals_the_live_op_only() {
+        let net = std::sync::Arc::new(NetworkActivity::new(NetworkMode::Auto));
+        let op = net.publish_op("op-x".into(), vec![]);
+        assert!(!op.is_cancelled());
+        assert!(net.cancel_publish("op-x"));
+        assert!(op.is_cancelled());
+        drop(op);
+        assert!(!net.cancel_publish("op-x"), "dropped op is unregistered");
     }
 
     #[test]

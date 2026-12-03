@@ -664,30 +664,18 @@
 		if (ok) shelveOpen = false;
 	}
 
-	let deleting = $state(false);
-	async function onDeleteAction() {
-		if (!isOwnEvent || deleting) return;
-		if (
-			!window.confirm(
-				'Publish a deletion request (NIP-09) for this event? tendrl hides it locally; relays that honor deletions will drop it.'
-			)
-		)
-			return;
-		deleting = true;
-		try {
-			const resp = await api.deleteDiscussion({ event_id: n.id, reason: 'deleted by author' });
-			app.pushToast(
-				resp.broadcast.total === 0
-					? 'Deletion recorded locally (no publish relays)'
-					: `Deletion requested (${resp.broadcast.successful}/${resp.broadcast.total} relays)`,
-				'success'
-			);
-			onclose();
-		} catch (e) {
-			app.pushToast(api.errorMessage(e, 'Delete failed'), 'error', 5000);
-		} finally {
-			deleting = false;
-		}
+	// Delete: the broadcast picker in delete mode, rooted here — this event
+	// and everything connected to it, nothing ticked; you pick which of
+	// your events to retract and on which relays, with a count before
+	// anything is signed (no browser dialog, never every publish relay).
+	function onDeleteAction() {
+		if (!isOwnEvent) return;
+		app.broadcastModal = {
+			...(dTag ? { coord: `${n.kind}:${n.pubkey}:${dTag}` } : { id: n.id }),
+			title: null,
+			mode: 'delete'
+		};
+		onclose();
 	}
 
 	function onModalKeydown(e: KeyboardEvent) {
@@ -1367,11 +1355,10 @@
 					<button
 						class="evm__action evm__action--danger"
 						onclick={onDeleteAction}
-						disabled={deleting}
-						title="Publish a NIP-09 deletion request for this event (yours only)"
+						title="Delete — pick which of your events (this one and anything connected to it) to retract, and on which relays; NIP-09 deletion requests, signed only after you confirm"
 					>
 						<span class="evm__key">d</span>
-						<span class="evm__action-label">{deleting ? 'Deleting…' : 'Delete'}</span>
+						<span class="evm__action-label">Delete…</span>
 					</button>
 				{/if}
 			</div>

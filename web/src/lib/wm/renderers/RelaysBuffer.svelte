@@ -37,6 +37,9 @@
 		/** Search relay: joins the read relays for fetches of its
 		 *  search kinds. */
 		search: boolean;
+		/** Bulk-trusted: a send of more than 50 events to only such
+		 *  relays skips the "are you sure". */
+		bulk: boolean;
 		/** False = parked: kept on file with its roles/claims but in no
 		 *  working set — every operation skips it until reactivated. */
 		active: boolean;
@@ -164,6 +167,7 @@
 						auth: false,
 						broadcast: false,
 						search: false,
+						bulk: false,
 						active: true,
 						kinds: []
 					};
@@ -181,6 +185,7 @@
 			for (const url of cfg.broadcast?.urls ?? []) ensure(url).broadcast = true;
 			for (const url of cfg.auth?.urls ?? []) ensure(url).auth = true;
 			for (const url of cfg.search?.urls ?? []) ensure(url).search = true;
+			for (const url of cfg.bulk?.urls ?? []) ensure(url).bulk = true;
 			// Kinds are kept on file when the search flag is off, so a
 			// relay can appear here with no set membership at all.
 			for (const [url, kinds] of Object.entries(cfg.search_kinds ?? {})) {
@@ -201,6 +206,7 @@
 					else if (set === 'broadcast') r.broadcast = true;
 					else if (set === 'auth') r.auth = true;
 					else if (set === 'search') r.search = true;
+					else if (set === 'bulk') r.bulk = true;
 				}
 			}
 			rows = [...map.values()].sort((a, b) => a.url.localeCompare(b.url));
@@ -280,7 +286,7 @@
 		}
 	}
 
-	type ToggleField = 'read' | 'write' | 'auth' | 'broadcast' | 'search';
+	type ToggleField = 'read' | 'write' | 'auth' | 'broadcast' | 'search' | 'bulk';
 	async function toggle(url: string, field: ToggleField) {
 		const row = rows.find((r) => r.url === url);
 		if (!row) return;
@@ -304,6 +310,8 @@
 				);
 			} else if (field === 'search') {
 				await (next.search ? api.addRelay('search', url) : api.removeRelay('search', url));
+			} else if (field === 'bulk') {
+				await (next.bulk ? api.addRelay('bulk', url) : api.removeRelay('bulk', url));
 			} else {
 				// Reconcile the row's read/write into explicit fetch + publish set
 				// membership, and drop it from the legacy `general` set (which means
@@ -413,6 +421,7 @@
 			await api.removeRelay('broadcast', url);
 			await api.removeRelay('auth', url);
 			await api.removeRelay('search', url);
+			await api.removeRelay('bulk', url);
 			// Search kinds outlive the search flag by design, so a full
 			// delete has to clear them too or the row would come back
 			// with every toggle off.
@@ -1373,7 +1382,7 @@
 	<div class="relays-header">
 		<div class="relays-header-title">
 			<span>Relay configuration</span>
-			<span class="relays-hint">auth · read · write · search · broadcast — changes apply live and persist</span>
+			<span class="relays-hint">auth · read · write · search · broadcast · bulk — changes apply live and persist</span>
 		</div>
 		<div class="relays-header-actions">
 			<button
@@ -1756,6 +1765,13 @@
 								onclick={() => toggle(row.url, 'broadcast')}
 								title="Mark this relay as a broadcast / aggregator target. Never auto-published to — only when you explicitly opt in per event."
 							>broadcast</button>
+							<button
+								class="pill toggle-pill toggle-pill--bulk"
+								class:toggle-pill--on={row.bulk}
+								disabled={!row.active}
+								onclick={() => toggle(row.url, 'bulk')}
+								title="Bulk-trusted: a send of more than 50 events to only bulk relays goes out without the ARE YOU SURE question. Off = always ask."
+							>bulk</button>
 						</div>
 
 						<button

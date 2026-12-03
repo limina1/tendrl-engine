@@ -443,6 +443,9 @@ impl Engine {
             relay_config.general.urls, relay_config.fetch.urls, relay_config.publish.urls
         );
 
+        let network = Arc::new(NetworkActivity::new(NetworkMode::Confirm));
+        network.set_bulk_trusted(&relay_config.bulk);
+
         Ok(Engine {
             ndb: Arc::new(ndb),
             relay_config: StdRwLock::new(relay_config),
@@ -464,7 +467,7 @@ impl Engine {
             // main.rs still overrides this from `config.network.mode`, but the
             // pre-config default must be Confirm so a fresh / zero-config / parse-
             // failed boot never auto-fetches (matches config.rs's default_network_mode).
-            network: Arc::new(NetworkActivity::new(NetworkMode::Confirm)),
+            network,
             store_events: tokio::sync::broadcast::channel(512).0,
             nip11_cache: crate::nip11::Nip11Cache::new(),
             inventory_cache: std::sync::Mutex::new(None),
@@ -954,6 +957,7 @@ impl Engine {
             publish: rc.publish.urls.clone(),
             broadcast: rc.broadcast.urls.clone(),
             auth: rc.auth.urls.clone(),
+            bulk: rc.bulk.clone(),
             search: rc.search.clone(),
             legacy_indexer: Vec::new(),
             named: rc.named_sets.clone(),
@@ -1471,6 +1475,8 @@ impl Engine {
             // Auth opt-ins are local consent, not functional routing —
             // a reset drops them like broadcast.
             rc.auth.urls = sets.auth.clone();
+            // Bulk trust is consent too — dropped with the rest.
+            rc.bulk = sets.bulk.clone();
             rc.search = sets.search.clone();
             // Search kinds are functional routing config: a reset returns
             // them to the seeded defaults, dropping any user-added ones —
@@ -1502,6 +1508,10 @@ impl Engine {
     /// relays (and, later, importable). Best-effort: warns rather than failing
     /// the mutation, matching `add_relay`'s write-through philosophy.
     fn persist_relay_sets_to_config(&self) {
+        // Every relay mutation lands here: keep the publish gate's copy
+        // of the bulk-trusted set current.
+        self.network
+            .set_bulk_trusted(&self.relay_config.read().unwrap().bulk);
         let Some(path) = self.config_path.clone() else {
             return;
         };
