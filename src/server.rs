@@ -532,6 +532,8 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         // picked relays — in any mode, local included (the pick is the approval).
         .route("/api/v1/broadcast/plan", get(crate::broadcast::handlers::plan))
         .route("/api/v1/broadcast/send", post(crate::broadcast::handlers::send))
+        // …and the same pick as NIP-09 deletion requests (own events only).
+        .route("/api/v1/broadcast/delete", post(crate::broadcast::handlers::delete))
         // Reading / listening history: local "where was I" per publication.
         .route(
             "/api/v1/history",
@@ -813,6 +815,10 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         .route(
             "/api/v1/network/fetch-kill",
             post(api::network_fetch_kill_handler),
+        )
+        .route(
+            "/api/v1/network/publish-cancel",
+            post(api::network_publish_cancel_handler),
         )
         .route(
             "/api/v1/network/reset-mode-choice",

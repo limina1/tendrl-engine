@@ -145,8 +145,18 @@
 
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') cancel();
-		if (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'INPUT') confirm();
+		// A bulk send wants a deliberate click, not a stray Enter.
+		if (e.key === 'Enter' && !intent.bulk && (e.target as HTMLElement).tagName !== 'INPUT') confirm();
 	}
+
+	const eventCount = $derived(manifest?.total ?? intent.event_ids.length);
+	const verb = $derived(
+		intent.label.startsWith('Delete')
+			? 'send deletion requests for'
+			: intent.label.startsWith('Broadcast') || !isPublication
+				? 'broadcast'
+				: 'publish'
+	);
 
 	function entryTitle(e: { title?: string; d_tag?: string; event_id: string }): string {
 		return e.title || e.d_tag || `${e.event_id.slice(0, 12)}…`;
@@ -171,6 +181,17 @@
 			</h3>
 			<button class="rf-close" onclick={cancel} aria-label="Close">×</button>
 		</header>
+
+		{#if intent.bulk}
+			<div class="rf-bulk" role="alert">
+				Are you sure you want to {verb}
+				<strong>{eventCount} event{plural(eventCount)}</strong> to
+				<strong>{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+				<div class="rf-bulk-relays">
+					{selectedRelays.map((u) => u.replace(/^wss?:\/\//, '')).join(' · ') || 'no relay selected'}
+				</div>
+			</div>
+		{/if}
 
 		<!-- Function: what's being replicated, in words (not JSON). -->
 		<div class="rf-section">
@@ -287,9 +308,15 @@
 				onclick={confirm}
 				disabled={selectedRelays.length === 0}
 			>
-				{isPublication ? 'Publish' : 'Broadcast'} to {selectedRelays.length} relay{plural(
-					selectedRelays.length
-				)}
+				{#if intent.bulk}
+					Yes, send {eventCount} event{plural(eventCount)} to {selectedRelays.length} relay{plural(
+						selectedRelays.length
+					)}
+				{:else}
+					{isPublication ? 'Publish' : 'Broadcast'} to {selectedRelays.length} relay{plural(
+						selectedRelays.length
+					)}
+				{/if}
 			</button>
 		</footer>
 	</div>
@@ -382,6 +409,24 @@
 		padding: 0 5px;
 		border-radius: 2px;
 		margin-left: 6px;
+	}
+	.rf-bulk {
+		margin: 8px 0;
+		padding: 10px 12px;
+		border: 1px solid var(--orange);
+		border-left: 4px solid var(--orange);
+		border-radius: var(--r-sm, 3px);
+		font-size: 1.1em;
+	}
+	.rf-bulk strong {
+		color: var(--orange);
+		font-size: 1.25em;
+	}
+	.rf-bulk-relays {
+		margin-top: 4px;
+		font-size: var(--t-sm);
+		color: var(--base7);
+		word-break: break-all;
 	}
 	.rf-function {
 		margin: 0;

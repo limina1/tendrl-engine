@@ -42,9 +42,10 @@ await sleep(500);
 const rows = await count('.bk-list .bk-row');
 check('rows', rows === 8, `${rows} rows`);
 const sel = await ev(`document.querySelector('.bk-bar span').textContent`);
-check('deleted-unpicked', /^7 of 8/.test(sel), sel);
+check('nothing-picked', /^0 of 8/.test(sel), sel);
 check('local-note', (await count('.bk-note')) === 1);
 await shot('modal');
+await clickJs(byText('.bk-bar button', /^all$/)); await sleep(200);
 // kind facet: uncheck 9802
 await clickJs(byText('.bk-facet label', /^9802/)); await sleep(300);
 const rows2 = await count('.bk-list .bk-row');
@@ -53,10 +54,10 @@ await clickJs(byText('.bk-bar button', /^none$/)); await sleep(200);
 const sel2 = await ev(`document.querySelector('.bk-bar span').textContent`);
 check('none', /^0 of 6/.test(sel2), sel2);
 const hidden = await ev(`document.querySelector('.bk-foot .bk-hint')?.textContent ?? ''`);
-check('hidden-picked-note', /1 selected but hidden/.test(hidden), hidden);
+check('hidden-picked-note', /2 selected but hidden/.test(hidden), hidden);
 await clickJs(byText('.bk-bar button', /^all$/)); await sleep(200);
 const go = await ev(`document.querySelector('.bk-go').textContent.trim()`);
-check('send-label', /broadcast 6 events → 3 relays/.test(go), go);
+check('send-label', /broadcast 6 events → 0 relays/.test(go), go);   // no relay pre-ticked
 await shot('filtered');
 // The event menu's Broadcast… opens the same picker (menu closes first).
 await clickJs(`document.querySelector('.bk-x')`); await sleep(400);

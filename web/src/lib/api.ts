@@ -4454,11 +4454,50 @@ export function getBroadcastPlan(root: { coord?: string; id?: string }): Promise
 
 /** Re-send the picked (already-signed) events to the picked relays —
  *  works in every network mode, local included. */
-export function broadcastSelected(ids: string[], relays: string[]): Promise<BroadcastSendResult> {
+/** `clientOp` (8–64 of `[A-Za-z0-9-]`) names the operation
+ *  `op-client-<clientOp>`, so the caller can stop it with cancelPublish. */
+export function broadcastSelected(
+	ids: string[],
+	relays: string[],
+	clientOp?: string
+): Promise<BroadcastSendResult> {
 	return fetchJson('/api/v1/broadcast/send', {
 		method: 'POST',
-		body: JSON.stringify({ ids, relays })
+		body: JSON.stringify({ ids, relays, client_op: clientOp })
 	});
+}
+
+export interface BroadcastDeleteResult {
+	/** Events the deletion requests name. */
+	targets: number;
+	/** Kind-5 events signed (one per kind, ≤100 targets each). */
+	deletions: number;
+	relays: { relay: string; accepted: number; rejected: number; message: string | null }[];
+}
+
+/** Sign NIP-09 deletion requests for the picked events (all must be the
+ *  active signer's own), store them, send them to the picked relays — in
+ *  every network mode, like broadcastSelected. */
+export function deleteSelected(
+	ids: string[],
+	relays: string[],
+	reason?: string,
+	clientOp?: string
+): Promise<BroadcastDeleteResult> {
+	return fetchJson('/api/v1/broadcast/delete', {
+		method: 'POST',
+		body: JSON.stringify({ ids, relays, reason, client_op: clientOp })
+	});
+}
+
+/** Stop an in-flight publish / broadcast by its operation id. Events a
+ *  relay already accepted stay there. */
+export async function cancelPublish(operationId: string): Promise<boolean> {
+	const r = await fetchJson<{ cancelled: boolean }>('/api/v1/network/publish-cancel', {
+		method: 'POST',
+		body: JSON.stringify({ operation_id: operationId })
+	});
+	return r.cancelled;
 }
 
 export function mirrorNarration(req: { url: string; server?: string }): Promise<{

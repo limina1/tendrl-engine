@@ -3277,6 +3277,35 @@ curl -s -XPOST localhost:3131/api/v1/broadcast/send -H 'content-type: applicatio
 node scripts/verify/broadcast-modal.mjs --port 3131  # 11 checks
 #+end_src
 
+* Broadcast: nothing pre-ticked, delete mode, bulk confirm, stop
+Isolated engine on :3131, local mode, publish set = theforest ONLY (the
+check script ticks only that relay; a restart can re-seed the publish set —
+re-check =/relays= before running). A throwaway user key; theforest refuses
+it, so every send is "rejected" — that still proves the socket opened.
+#+begin_src sh
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+curl -s -XPOST $B/network/mode -H "$J" -d '{"mode":"local"}'
+USEC=$(nak key generate); UPK=$(nak key public $USEC); OSEC=$(nak key generate)
+curl -s -XPOST $B/identity/login -H "$J" -d "{\"ncryptsec\":\"$(nak key encrypt $USEC pw < /dev/null)\"}"
+curl -s -XPOST $B/identity/unlock -H "$J" -d '{"password":"pw"}'
+# fixture: own 30040 + 230 sections (> 50 → bulk; > 100 → chunked kind-5s) + one foreign highlight
+ev(){ nak event "$@" < /dev/null; }; : > fx.jsonl; args=()
+for i in $(seq 1 230); do ev --sec $USEC -k 30041 -d s$i -t title=S$i -t m=text/markdown -c "section $i" >> fx.jsonl; args+=(-t a="30041:$UPK:s$i"); done
+ev --sec $USEC -k 30040 -d kb -t title="Test KB" "${args[@]}" >> fx.jsonl
+ev --sec $OSEC -k 9802 -t a="30041:$UPK:s1" -c section >> fx.jsonl
+curl -s -XPOST $B/ingest -H 'content-type: application/x-ndjson' --data-binary @fx.jsonl
+# publish set → theforest only
+curl -s -XPOST $B/config/update -H "$J" -d '{"add_relay":{"set":"publish","url":"wss://theforest.nostr1.com"}}'
+curl -s $B/relays | jq -c '{publish:.publish.urls, broadcast:.broadcast.urls}'   # remove anything else
+# API: foreign refused, chunking (231 targets → 4 kind-5s: 100/100/30 + 1)
+MINE=$(curl -s "$B/broadcast/plan?coord=30040:$UPK:kb" | jq -c "[.rows[]|select(.pubkey==\"$UPK\")|.id]")
+# (bulk: this blocks on the confirm — approve via fetch-confirm, see "Driving the Confirm-mode intent flow")
+curl -s -XPOST $B/broadcast/delete -H "$J" -d "{\"ids\":$MINE,\"relays\":[\"wss://theforest.nostr1.com\"]}"
+curl -s -XPOST $B/network/publish-cancel -H "$J" -d '{"operation_id":"op-…"}'   # {"cancelled":true|false}
+# GUI (chromium --headless=new --remote-debugging-port=9333 --user-data-dir=<prof> about:blank)
+node scripts/verify/broadcast-bulk.mjs --port 3131 --search k:30040   # 21 checks
+#+end_src
+
 * Feed kinds + long-form reader (feat/longform-tools-kinds)
 Isolated engine on :3131 against theforest only, auto mode, a synced general feed:
 #+begin_src sh

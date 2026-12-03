@@ -758,6 +758,9 @@ export type FetchEvent =
 			relays: string[];
 			event_ids: string[];
 			needs_confirmation: boolean;
+			/** More than the engine's bulk threshold (50) — asked in every
+			 *  network mode; confirm wants a click, not Enter. */
+			bulk?: boolean;
 			summary?: RequestSummary;
 			manifest?: PublishManifest;
 	  }

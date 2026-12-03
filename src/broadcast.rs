@@ -165,6 +165,53 @@ pub fn deleted_targets(events: &[Value]) -> HashSet<String> {
     out
 }
 
+/// Targets per kind-5. A whole knowledge base is hundreds of events; one
+/// deletion per chunk keeps each under relay size caps (~100 × e + a tags
+/// ≈ 20 KB) without asking the signer for hundreds of signatures.
+pub const DELETE_CHUNK: usize = 100;
+
+/// NIP-09 deletion requests for `targets` (all the signer's own): grouped
+/// by kind so each carries an exact `k`, chunked by `DELETE_CHUNK`. Each
+/// target gets an `e` tag; an addressable one also its `a` coordinate, so
+/// relays drop every version up to the deletion's `created_at`.
+pub fn deletion_templates(
+    targets: &[Value],
+    reason: &str,
+    created_at: i64,
+) -> Vec<crate::signing::EventTemplate> {
+    let mut by_kind: Vec<(u64, Vec<&Value>)> = Vec::new();
+    for ev in targets {
+        let k = kind_of(ev);
+        match by_kind.iter_mut().find(|(kk, _)| *kk == k) {
+            Some((_, v)) => v.push(ev),
+            None => by_kind.push((k, vec![ev])),
+        }
+    }
+    let mut out = Vec::new();
+    for (kind, evs) in by_kind {
+        for chunk in evs.chunks(DELETE_CHUNK) {
+            let mut tags: Vec<Vec<String>> = Vec::new();
+            for ev in chunk {
+                tags.push(vec!["e".into(), str_of(ev, "id").to_string()]);
+                if (30000..40000).contains(&kind) {
+                    if let Some(c) = coord_of(ev) {
+                        tags.push(vec!["a".into(), c]);
+                    }
+                }
+            }
+            tags.push(vec!["k".into(), kind.to_string()]);
+            out.push(crate::signing::EventTemplate {
+                kind: 5,
+                created_at,
+                tags,
+                content: reason.to_string(),
+                pubkey: None,
+            });
+        }
+    }
+    out
+}
+
 fn is_deleted(ev: &Value, deleted: &HashSet<String>) -> bool {
     let pk = str_of(ev, "pubkey");
     deleted.contains(&format!("{pk}|{}", str_of(ev, "id")))
@@ -472,6 +519,10 @@ pub mod handlers {
     pub struct BroadcastBody {
         pub ids: Vec<String>,
         pub relays: Vec<String>,
+        /// Caller-minted operation id (`network::client_operation_id`) —
+        /// lets the picker stop its own send via `/network/publish-cancel`.
+        #[serde(default)]
+        pub client_op: Option<String>,
     }
 
     /// `POST /api/v1/broadcast/send {ids, relays}` — send the picked
@@ -508,17 +559,29 @@ pub mod handlers {
 
         let _permit = crate::relay::permit(&relays);
         let manifest = crate::network::PublishManifest::from_events(events.iter());
-        let op = engine.network().begin_publish_operation_approved(
-            format!(
-                "Broadcast — {} event(s) to {} relay(s)",
-                events.len(),
-                relays.len()
-            ),
-            relays.clone(),
-            ids,
-            None,
-            Some(manifest),
-        );
+        let op = engine
+            .network()
+            .begin_publish_operation_approved(
+                format!(
+                    "Broadcast — {} event(s) to {} relay(s)",
+                    events.len(),
+                    relays.len()
+                ),
+                relays.clone(),
+                ids,
+                None,
+                Some(manifest),
+                body.client_op.as_deref(),
+            )
+            .await
+            .map_err(|_| EngineError::BadRequest("broadcast cancelled — nothing sent".into()))?;
+        // A bulk confirm may have narrowed the set.
+        let relays: Vec<String> = op.relays().to_vec();
+        if relays.is_empty() {
+            return Err(EngineError::BadRequest(
+                "no relay left — nothing sent".into(),
+            ));
+        }
         for url in &relays {
             op.relay_status(url.clone(), crate::network::RelayStatusValue::Connecting);
         }
@@ -569,6 +632,153 @@ pub mod handlers {
             "relays": per_relay,
         })))
     }
+    #[derive(Deserialize)]
+    pub struct DeleteBody {
+        pub ids: Vec<String>,
+        pub relays: Vec<String>,
+        #[serde(default)]
+        pub reason: Option<String>,
+        #[serde(default)]
+        pub client_op: Option<String>,
+    }
+
+    /// `POST /api/v1/broadcast/delete {ids, relays, reason?}` — sign NIP-09
+    /// deletion requests for the picked events (every one must be the
+    /// active signer's own), store them, and send them to the picked
+    /// relays. Like `send`, the pick is the approval: runs in every mode.
+    pub async fn delete(
+        State(st): State<ChatAppState>,
+        axum::Extension(signing): axum::Extension<crate::signing::SigningController>,
+        Json(body): Json<DeleteBody>,
+    ) -> std::result::Result<Json<Value>, EngineError> {
+        let engine = &st.engine;
+        let relays: Vec<String> = body
+            .relays
+            .iter()
+            .map(|u| crate::relay_url::normalize_relay_url(u))
+            .filter(|u| !u.is_empty())
+            .collect();
+        if relays.is_empty() {
+            return Err(EngineError::BadRequest("pick at least one relay".into()));
+        }
+        if body.ids.is_empty() {
+            return Err(EngineError::BadRequest("pick at least one event".into()));
+        }
+        let me = crate::api::require_active_pubkey(&signing).await?;
+        let mut targets: Vec<Value> = Vec::with_capacity(body.ids.len());
+        let mut foreign = 0usize;
+        for id in &body.ids {
+            let ev = engine
+                .get_by_id(id, FetchPolicy::LocalOnly)
+                .await?
+                .ok_or_else(|| EngineError::NotFound(format!("no local event with id {id}")))?;
+            if str_of(&ev, "pubkey") != me {
+                foreign += 1;
+            }
+            targets.push(ev);
+        }
+        if foreign > 0 {
+            return Err(EngineError::Auth(format!(
+                "{foreign} of the picked events are not yours — only an event's author can request its deletion"
+            )));
+        }
+
+        // Ask (bulk) before anything is signed: the intent lists the
+        // targets — what the deletion requests will name.
+        let _permit = crate::relay::permit(&relays);
+        let manifest = crate::network::PublishManifest::from_events(targets.iter());
+        let target_ids: Vec<String> = targets
+            .iter()
+            .map(|e| str_of(e, "id").to_string())
+            .collect();
+        let op = engine
+            .network()
+            .begin_publish_operation_approved(
+                format!(
+                    "Delete — deletion requests for {} event(s) to {} relay(s)",
+                    targets.len(),
+                    relays.len()
+                ),
+                relays.clone(),
+                target_ids,
+                None,
+                Some(manifest),
+                body.client_op.as_deref(),
+            )
+            .await
+            .map_err(|_| EngineError::BadRequest("deletion cancelled — nothing signed".into()))?;
+        let relays: Vec<String> = op.relays().to_vec();
+        if relays.is_empty() {
+            return Err(EngineError::BadRequest(
+                "no relay left — nothing signed".into(),
+            ));
+        }
+
+        let templates = deletion_templates(
+            &targets,
+            body.reason.as_deref().unwrap_or(""),
+            crate::api::unix_now_i64(),
+        );
+        let mut signed: Vec<Value> = Vec::with_capacity(templates.len());
+        for mut t in templates {
+            if op.is_cancelled() {
+                op.fail("stopped before sending — nothing sent");
+                return Err(EngineError::BadRequest("stopped — nothing sent".into()));
+            }
+            t.pubkey = Some(me.clone());
+            let ev = match signing.sign(t).await {
+                Ok(ev) => ev,
+                Err(e) => {
+                    let err = crate::api::map_publish_sign_error(e);
+                    op.fail(format!("signing failed: {err}"));
+                    return Err(err);
+                }
+            };
+            if let Err(e) = engine.ingest_event(&ev.to_string()) {
+                op.fail(format!("storing failed: {e}"));
+                return Err(e);
+            }
+            signed.push(ev);
+        }
+        let event_jsons: Vec<String> = signed.iter().map(|e| e.to_string()).collect();
+        for url in &relays {
+            op.relay_status(url.clone(), crate::network::RelayStatusValue::Connecting);
+        }
+        let results = crate::api::publish_and_verify(engine, &op, &relays, &event_jsons).await;
+        for r in &results {
+            op.relay_status(r.relay_url.clone(), crate::api::publish_result_status(r));
+        }
+        let accepted = results.iter().filter(|r| r.success).count();
+        op.complete(accepted);
+        for r in results.iter().filter(|r| r.success) {
+            if let Some(j) = event_jsons
+                .iter()
+                .zip(signed.iter())
+                .find(|(_, e)| str_of(e, "id") == r.event_id)
+                .map(|(j, _)| j)
+            {
+                let _ = engine.record_event_relay(j, &r.relay_url);
+            }
+        }
+
+        let per_relay: Vec<Value> = relays
+            .iter()
+            .map(|url| {
+                let mine: Vec<_> = results.iter().filter(|r| &r.relay_url == url).collect();
+                let ok = mine.iter().filter(|r| r.success).count();
+                let first_err = mine
+                    .iter()
+                    .find(|r| !r.success)
+                    .and_then(|r| r.message.clone());
+                json!({ "relay": url, "accepted": ok, "rejected": mine.len() - ok, "message": first_err })
+            })
+            .collect();
+        Ok(Json(json!({
+            "targets": targets.len(),
+            "deletions": signed.len(),
+            "relays": per_relay,
+        })))
+    }
 }
 
 #[cfg(test)]
@@ -607,6 +817,41 @@ mod tests {
             role_of(&ev("5", 9802, "bb", vec![]), &tree, &hl),
             "highlight"
         );
+    }
+
+    #[test]
+    fn deletion_templates_group_by_kind_chunk_and_address() {
+        let pk = "aa";
+        let mut evs = vec![ev("x1", 30040, pk, vec![vec!["d", "root"]])];
+        for i in 0..(DELETE_CHUNK + 5) {
+            let d = format!("s{i}");
+            evs.push(ev(&format!("s{i}"), 30041, pk, vec![vec!["d", d.as_str()]]));
+        }
+        evs.push(ev("h1", 9802, pk, vec![]));
+        let ts = deletion_templates(&evs, "gone", 7);
+        // 30040 ×1, 30041 ×2 chunks, 9802 ×1
+        assert_eq!(ts.len(), 4);
+        assert!(ts
+            .iter()
+            .all(|t| t.kind == 5 && t.content == "gone" && t.created_at == 7));
+        let k = |t: &crate::signing::EventTemplate| {
+            t.tags
+                .iter()
+                .find(|x| x[0] == "k")
+                .map(|x| x[1].clone())
+                .unwrap()
+        };
+        assert_eq!(k(&ts[0]), "30040");
+        assert!(ts[0]
+            .tags
+            .contains(&vec!["a".to_string(), "30040:aa:root".to_string()]));
+        assert_eq!(
+            ts[1].tags.iter().filter(|x| x[0] == "e").count(),
+            DELETE_CHUNK
+        );
+        assert_eq!(ts[2].tags.iter().filter(|x| x[0] == "e").count(), 5);
+        assert_eq!(k(&ts[3]), "9802");
+        assert!(!ts[3].tags.iter().any(|x| x[0] == "a"));
     }
 
     #[test]
