@@ -8,6 +8,8 @@
 	import RefreshIcon from '$lib/components/RefreshIcon.svelte';
 	import type { NostrEvent, SearchResult, EditorInsertMode } from '$lib/types';
 	import ProfileName from './ProfileName.svelte';
+	import { untrack } from 'svelte';
+	import { countsLabel, wantHighlightCounts } from '$lib/discussions/highlight-counts.svelte';
 	import ReplyBox from './ReplyBox.svelte';
 	import { getAppState } from '$lib/state.svelte';
 	import { isHex64, stripNostrPrefix } from '$lib/nostr/nip19';
@@ -288,6 +290,14 @@
 		if (list.length === 1) attNav(list[0]);
 		else if (list.length > 1) attachedOpen = attachedOpen === g ? null : g;
 	}
+
+	// Hovering a highlight row says what hangs off it (annotations,
+	// comments) — counts are asked for when the list unfolds.
+	$effect(() => {
+		const list = attachedOpen && attached ? attached[attachedOpen] : [];
+		const ids = list.filter((ev) => ev.kind === 9802).map((ev) => ev.id);
+		if (ids.length) untrack(() => wantHighlightCounts(ids));
+	});
 
 	function attTag(ev: api.AttachedEvent, name: string): string | null {
 		return ev.tags.find((t) => t[0] === name)?.[1] ?? null;
@@ -1184,7 +1194,13 @@
 				{#if attachedOpen && attached}
 					<div class="evm__att-list">
 						{#each attached[attachedOpen] as ev (ev.id)}
-							<button class="evm__att-row" onclick={() => attNav(ev)} title="Open this event's menu">
+							<button
+								class="evm__att-row"
+								onclick={() => attNav(ev)}
+								title={ev.kind === 9802 && countsLabel(ev.id)
+									? `${countsLabel(ev.id)} — open this highlight's menu`
+									: "Open this event's menu"}
+							>
 								<span class="evm__att-rowwho"><ProfileName pubkey={ev.pubkey} /></span>
 								<span class="evm__att-rowlabel">{attLabel(ev)}</span>
 								<span class="evm__att-dim">{formatTime(ev.created_at)}</span>

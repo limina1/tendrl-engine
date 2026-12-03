@@ -2871,6 +2871,7 @@
 	ontouchstart={onReaderTouchStart}
 	ontouchend={onReaderTouchEnd}
 	onclick={onReaderClick}
+	data-hl-click="drawer"
 >
 	<div class="toolbar" data-tour="reader-toolbar" style:display={note ? 'none' : undefined}>
 		{#if showTocButton}
