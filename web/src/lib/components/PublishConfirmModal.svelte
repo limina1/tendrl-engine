@@ -34,10 +34,13 @@
 		return n === 1 ? '' : 's';
 	}
 
+	// The picker's delete mode: the intent lists the events to retract.
+	const isDelete = $derived(intent.label.startsWith('Delete'));
+
 	// The "function" line — what this publish replicates, in words.
 	const functionLine = $derived.by(() => {
 		if (!manifest) return intent.label;
-		if (isPublication) {
+		if (isPublication || isDelete) {
 			const parts: string[] = [];
 			if (manifest.index_count > 0)
 				parts.push(`${manifest.index_count} index${manifest.index_count === 1 ? '' : 'es'}`);
@@ -46,6 +49,7 @@
 			const other = manifest.total - manifest.index_count - manifest.section_count;
 			if (other > 0) parts.push(`${other} other`);
 			const shape = parts.join(' + ');
+			if (isDelete) return `Delete ${manifest.total} event${plural(manifest.total)} — ${shape}`;
 			return `Replicate ${shape}${manifest.nested ? ' · nested tree' : ''}`;
 		}
 		return `Broadcast ${manifest.total} event${plural(manifest.total)}`;
@@ -95,10 +99,15 @@
 	const procedure = $derived.by(() => {
 		const n = selectedRelays.length;
 		const evs = manifest?.total ?? intent.event_ids.length;
-		const steps = [
-			`Broadcast ${evs} event${plural(evs)} → ${n} relay${plural(n)}`,
-			'Record relay provenance for accepted events'
-		];
+		const steps = isDelete
+			? [
+					`Sign NIP-09 deletion requests naming ${evs} event${plural(evs)}`,
+					`Send them → ${n} relay${plural(n)}`
+				]
+			: [
+					`Broadcast ${evs} event${plural(evs)} → ${n} relay${plural(n)}`,
+					'Record relay provenance for accepted events'
+				];
 		return steps;
 	});
 
@@ -151,7 +160,7 @@
 
 	const eventCount = $derived(manifest?.total ?? intent.event_ids.length);
 	const verb = $derived(
-		intent.label.startsWith('Delete')
+		isDelete
 			? 'send deletion requests for'
 			: intent.label.startsWith('Broadcast') || !isPublication
 				? 'broadcast'
@@ -176,7 +185,7 @@
 	>
 		<header class="rf-header">
 			<h3 class="rf-title">
-				<span class="rf-pattern">{isPublication ? 'publication' : 'broadcast'}</span>
+				<span class="rf-pattern">{isDelete ? 'delete' : isPublication ? 'publication' : 'broadcast'}</span>
 				{intent.label}
 			</h3>
 			<button class="rf-close" onclick={cancel} aria-label="Close">×</button>
@@ -184,7 +193,7 @@
 
 		{#if intent.bulk}
 			<div class="rf-bulk" role="alert">
-				Are you sure you want to {verb}
+				<strong class="rf-bulk-ask">Are you sure</strong> you want to {verb}
 				<strong>{eventCount} event{plural(eventCount)}</strong> to
 				<strong>{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
 				<div class="rf-bulk-relays">
@@ -413,14 +422,19 @@
 	.rf-bulk {
 		margin: 8px 0;
 		padding: 10px 12px;
-		border: 1px solid var(--orange);
-		border-left: 4px solid var(--orange);
+		border: 1px solid var(--red);
+		border-left: 4px solid var(--red);
 		border-radius: var(--r-sm, 3px);
 		font-size: 1.1em;
 	}
+	/* "ARE YOU SURE" and the counts share one type: red, bold, larger. */
 	.rf-bulk strong {
-		color: var(--orange);
+		color: var(--red);
+		font-weight: 700;
 		font-size: 1.25em;
+	}
+	.rf-bulk-ask {
+		text-transform: uppercase;
 	}
 	.rf-bulk-relays {
 		margin-top: 4px;

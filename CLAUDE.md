@@ -115,7 +115,10 @@ Engine-level `NetworkMode` toggle and a ring buffer of recent relay fetch activi
   The picker opens with **nothing ticked** (events and relays) and a big
   `N events → M relays` summary; its **delete** mode signs NIP-09 kind-5s
   for the ticked own events (`POST /broadcast/delete`, grouped by kind,
-  ≤100 targets each, `e` + `a` tags) and sends them the same way.
+  ≤100 targets each, `e` + `a` tags) and sends them the same way. The
+  event menu's **Delete…** (`a d`, own events) opens the picker in delete
+  mode rooted at that event (`BroadcastModalState.mode`) — there is no
+  one-click delete.
 - **Bulk confirm**: any publish of more than `network::BULK_CONFIRM_EVENTS`
   (50) events asks first, in every mode — the picker's sends included
   (`PublishIntent.bulk`; PublishConfirmModal asks "are you sure…", Enter

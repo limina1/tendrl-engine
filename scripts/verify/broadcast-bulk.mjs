@@ -94,6 +94,15 @@ await shot('delete-confirm');
 await clickJs(`document.querySelector('.rf-action--primary')`);
 check('delete-result', await waitFor('.bk-result li', 120, 250) && /rejected|accepted/.test(await text('.bk-result')) && !/stopped/.test(await text('.bk-result')), await text('.bk-result'));
 await shot('delete-done');
+
+// 5. Event menu → Delete… opens the picker already in delete mode, nothing ticked.
+await clickJs(`document.querySelector('.bk-x')`); await sleep(400);
+await clickJs(`document.querySelector('button[title^="Open this publication"]')`); await sleep(1500);
+check('menu-delete-item', (await count('.evm__action--danger')) === 1, await text('.evm__action--danger'));
+await clickJs(`document.querySelector('.evm__action--danger')`);
+check('menu-opens-delete', (await waitFor('.bk-modal .bk-list li', 30, 300)) && /delete/.test(await text('.bk-mode-btn--on')), await text('.bk-mode-btn--on'));
+check('menu-nothing-ticked', (await count('.bk-list input:checked')) === 0 && (await count('.bk-sec input:checked')) === 0);
+await shot('menu-delete');
 ws.close();
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n${results.length - failed}/${results.length} passed · screenshots in ${OUT}`);

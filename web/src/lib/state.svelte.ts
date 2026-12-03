@@ -100,6 +100,8 @@ export type BroadcastModalState = {
 	coord?: string;
 	id?: string;
 	title: string | null;
+	/** Open straight in delete mode (the event menu's Delete…). */
+	mode?: 'broadcast' | 'delete';
 };
 
 export type AgentServicesModalState = {

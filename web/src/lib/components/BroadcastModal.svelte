@@ -66,6 +66,7 @@
 
 	$effect(() => {
 		const root = req ? { coord: req.coord, id: req.id } : null;
+		const openMode = req?.mode ?? 'broadcast';
 		if (!root || (!root.coord && !root.id)) return;
 		let live = true;
 		api
@@ -78,6 +79,8 @@
 				// went to every publish relay off the old pre-ticked defaults).
 				picked = {};
 				relayOn = {};
+				mode = openMode;
+				result = null;
 			})
 			.catch((e) => {
 				if (live) loadErr = e instanceof Error ? e.message : String(e);
