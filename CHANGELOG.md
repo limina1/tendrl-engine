@@ -1,3 +1,8 @@
+## v0.25.1 — 2026-12-03
+
+- fix(reader): Enter in the highlights drawer activates the row
+- feat(reader): keyboard highlights drawer (SPC t h) + drawer state survives window switches
+
 ## v0.25.0 — 2026-12-03
 
 - feat(delete): batch kind-5s to the relays' NIP-11 tag limit, 100 where none is reported
