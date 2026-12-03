@@ -286,6 +286,11 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   markup-native link/image/path (`scheme:`, `://`, `foo.png`, …) is skipped
   (`is_markup_link_target`) so it never overrides Markdown/Org/AsciiDoc's own
   links. Returns typed `NostrdownRef`s with byte offsets + NIP-54 slug normalization.
+  NIP-27 `nostr:npub1…` / `nostr:nprofile1…` read as mentions too, by the
+  content's kind (`RefSyntax::for_kind`, the resolve item's `kind`, else
+  `coord`'s): 1 / 1111 → NIP-27 only (a `{{…}}` stays text), every other
+  kind → nostrdown + NIP-27. Web: `EventContent.svelte` resolves a whole
+  event body (comments, annotations, notes) and pulls unnamed profiles.
   Resolution is engine-side (`PublicationEngine::resolve_refs` →
   `POST /api/v1/nostrdown/resolve`): `ref:`→**sibling-only** by title-slug (d-tags
   are opaque nanoids, so the human slug matches the `T` tag/normalized title;

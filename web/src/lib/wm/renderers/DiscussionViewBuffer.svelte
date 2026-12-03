@@ -6,7 +6,7 @@
 	import CommentThread from '$lib/components/CommentThread.svelte';
 	import ReplyBox from '$lib/components/ReplyBox.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
-	import RichContent from '$lib/components/RichContent.svelte';
+	import EventContent from '$lib/components/EventContent.svelte';
 	import { countThread, flattenThread, type ThreadNode } from '$lib/discussions/thread';
 	import { prefetchAuthors } from '$lib/discussions/authors.svelte';
 	import AnnotationCard from '$lib/components/AnnotationCard.svelte';
@@ -59,6 +59,10 @@
 		const a = annotations.find((x) => annotationCoord(x) === addr);
 		return a ? { content: a.content, eventId: a.id } : null;
 	}
+
+	// Kinds the reader opens by coordinate (`reader:kind:pubkey:d`) — the
+	// rest go to the slim doc view.
+	const READER_KINDS = new Set([30040, 30041, 30023, 30818, 30817]);
 
 	const ROOT_KIND_LABEL: Record<number, string> = {
 		1: 'note',
@@ -241,9 +245,10 @@
 			const kind = parseInt(parts[0], 10);
 			const pubkey = parts[1];
 			const d_tag = parts.slice(2).join(':');
-			// A publication or a long-form document reads in the reader
-			// (tools sheet, highlights drawer); anything else the doc view.
-			if (kind === 30040 || kind === 30023 || kind === 30818 || kind === 30817) {
+			// A publication, a section or a long-form document reads in the
+			// reader (toolbar, tools sheet, highlights drawer); anything else
+			// the doc view.
+			if (READER_KINDS.has(kind)) {
 				store.openBuffer({
 					className: 'work',
 					buffer: {
@@ -292,8 +297,9 @@
 			const kind = parseInt(parts[0], 10);
 			const pubkey = parts[1];
 			const d_tag = parts.slice(2).join(':');
-			// 30040 → reader; other addressables → the canonical doc view.
-			const isPub = kind === 30040;
+			// Publications, sections and long-form → reader; other
+			// addressables → the canonical doc view.
+			const isPub = READER_KINDS.has(kind);
 			store.openBuffer({
 				className: 'work',
 				buffer: {
@@ -599,7 +605,7 @@
 					</button>
 				{/if}
 			{:else}
-				<div class="dv-comment"><RichContent content={event.content} /></div>
+				<div class="dv-comment"><EventContent {event} /></div>
 			{/if}
 			{#if isHighlight}
 				<HighlightCapture getContent={annotationContentFor} onposted={() => annVersion++} />

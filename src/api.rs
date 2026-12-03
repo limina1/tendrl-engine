@@ -1097,6 +1097,11 @@ pub struct ResolveNostrdownItem {
     /// nostrdb via `publication`).
     #[serde(default)]
     pub siblings: Vec<crate::publication::DraftSibling>,
+    /// The kind of the event the content belongs to: 1 / 1111 read NIP-27
+    /// `nostr:npub…` mentions only, everything else nostrdown + NIP-27.
+    /// Absent → the kind of `coord`, else nostrdown + NIP-27.
+    #[serde(default)]
+    pub kind: Option<u32>,
 }
 
 /// POST /api/v1/nostrdown/resolve body. Batched so the reader resolves every
@@ -1169,6 +1174,7 @@ pub async fn resolve_nostrdown_handler(
             coord: item.coord,
             author: item.author,
             siblings: item.siblings,
+            kind: item.kind,
         })
         .collect();
     let refs = pub_engine

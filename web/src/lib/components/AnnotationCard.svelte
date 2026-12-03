@@ -7,7 +7,7 @@
 	// after a post there so the card re-reads.
 	import * as api from '$lib/api';
 	import { getAppState } from '$lib/state.svelte';
-	import RichContent from './RichContent.svelte';
+	import EventContent from './EventContent.svelte';
 	import ProfileName from './ProfileName.svelte';
 	import CommentThread from './CommentThread.svelte';
 	import ReplyBox from './ReplyBox.svelte';
@@ -80,7 +80,7 @@
 		<span class="ann__time">{fmtTime(annotation.created_at)}</span>
 	</div>
 	<div class="ann__body" data-section-addr={coord}>
-		<RichContent content={annotation.content} {spans} />
+		<EventContent event={annotation} {spans} />
 	</div>
 	<div class="ann__actions">
 		<button
@@ -99,6 +99,12 @@
 			aria-expanded={commentsOpen}
 			onclick={() => (commentsOpen = !commentsOpen)}
 			>comment{#if commentCount}<span class="ann__n">{commentCount}</span>{/if}</button
+		>
+		<button
+			class="ann__act ann__act--menu"
+			onclick={() => app.getEventForModal(annotation.id)}
+			title="Open this annotation's menu"
+			>menu</button
 		>
 	</div>
 	{#if commentsOpen}
@@ -164,6 +170,9 @@
 	.ann__act.on {
 		color: var(--fg);
 		border-color: var(--base5);
+	}
+	.ann__act--menu {
+		margin-left: auto;
 	}
 	.ann__n {
 		color: var(--base5);

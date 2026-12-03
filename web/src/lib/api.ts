@@ -424,6 +424,10 @@ export interface ResolveNostrdownItem {
 	 *  `{{ref:slug}}` resolves in the composer's draft-reader preview before
 	 *  anything is published. Omit for published reads. */
 	siblings?: { title?: string; d_tag: string }[];
+	/** The kind of the event the content belongs to — picks the reference
+	 *  syntax engine-side: 1 / 1111 read NIP-27 `nostr:npub…` mentions only,
+	 *  anything else nostrdown + NIP-27. Absent → `coord`'s kind. */
+	kind?: number;
 }
 
 export async function resolveNostrdown(
@@ -489,7 +493,7 @@ function ndCacheKey(i: ResolveNostrdownItem): string {
 	const sib = i.siblings?.length
 		? ndFingerprint(i.siblings.map((s) => `${s.d_tag}:${s.title ?? ''}`).join('\n'))
 		: '';
-	return `${i.publication ?? ''}|${i.author ?? ''}|${i.coord ?? i.key}|${ndFingerprint(i.content)}|${sib}`;
+	return `${i.publication ?? ''}|${i.author ?? ''}|${i.coord ?? i.key}|${i.kind ?? ''}|${ndFingerprint(i.content)}|${sib}`;
 }
 function ndCountFound(m: Record<string, ResolvedRef[]>): number {
 	return Object.values(m).reduce((n, refs) => n + refs.filter((r) => r.found).length, 0);
