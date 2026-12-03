@@ -1,3 +1,13 @@
+## v0.25.0 — 2026-12-03
+
+- feat(delete): batch kind-5s to the relays' NIP-11 tag limit, 100 where none is reported
+- feat(broadcast): "Yes + don't ask again for these relays" = bulk-trusted relays
+- style(confirm): bulk question in three colours — red ARE YOU SURE, orange event count, green relay count
+- feat(broadcast): menu Delete… opens the picker in delete mode; "ARE YOU SURE" in the counts' type
+- feat(broadcast): delete mode, stop a running publish, confirm any publish over 50 events
+- fix(broadcast): picker starts with nothing ticked + a big events → relays summary
+- fix(broadcast): multi-event broadcast starts with every relay unticked
+
 ## v0.24.0 — 2026-11-30
 
 - chore(icon): app icon = glowing green tendrils (full-bleed PNG input for make-android-icon.sh)
