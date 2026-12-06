@@ -57,3 +57,10 @@ tracing-android = "0.2"
 # _exit on activity destroy — exit()'s atexit pass aborts inside
 # libonnxruntime (see the RunEvent::Exit handler in lib.rs).
 libc = "0.2"
+
+# tao 0.35.3 + the PR #1304 backport (tao 0.37 fix; Tauri 2.x pins ^0.35):
+# drain the event-loop proxy channel on every iteration. Without it a
+# navigate()/eval() sent while a lifecycle pipe event is pending is lost
+# and the boot sits on the splash forever. See mobile/vendor/README.org.
+[patch.crates-io]
+tao = { path = "../vendor/tao" }

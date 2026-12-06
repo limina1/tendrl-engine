@@ -327,6 +327,10 @@ historical), and the actual APK build is
   ends in =exit()=, whose static-destructor pass aborts inside
   libonnxruntime; the 2–20 s crash dump freezes the process and any
   relaunch in that window is lost or stuck on the starting window+
+- +[[file:fix-android-lost-wake.org][Lost wake]] — the splash→engine
+  =navigate()= was dropped by tao's Android loop whenever its wake
+  coincided with a lifecycle-pipe event ("stuck on loading"); tao
+  PR #1304 backported under =mobile/vendor/tao=+
   (fixed 2026-09-11: =_exit= on =RunEvent::Exit=; every close is
   still a process exit, so reopen stays a cold boot)
 - +[[file:fix-release-profile.org][Release profile]] — the 44 MB

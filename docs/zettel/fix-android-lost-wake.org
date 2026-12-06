@@ -1,0 +1,80 @@
+#+TITLE: Fix: Android Lost Wake (stuck on the loading screen)
+#+TYPE: fix
+#+STATUS: fixed
+#+DATE: 2026-09-13
+#+FIXED: 2026-09-13, fix/android-lost-wake
+
+* The issue (reported 2026-09-11, still present in v0.12.2)
+
+"Sometimes the app gets stuck on loading. When it happens, all I can do
+is close out, open it again and rapidly tap the screen before it hits
+the loading screen." The exit-crash fix
+([[file:fix-android-exit-crash.org][fix-android-exit-crash]]) removed a
+real failure on the close/relaunch path and the user reports the boot
+is snappier, but the lock-up itself survived it and the tapping trick
+still works. That fix was verified against the wrong mechanism.
+
+* Mechanism
+
+The host boots the engine in a tokio task and hands the WebView from
+the bundled splash to the engine origin with =window.navigate(...)=,
+then polls =window.url()= until it lands (=mobile/src-tauri/src/lib.rs=).
+Both calls run off the main thread, so =tauri-runtime-wry= turns each
+into an =EventLoopProxy::send_event= — a crossbeam push plus
+=ALooper_wake= on tao's Android looper. The =url()= getter then blocks
+on an unbounded =rx.recv()= until the main thread answers.
+
+tao 0.35's Android loop only drained that channel when =ALooper_pollAll=
+returned =POLL_WAKE=. But the looper consumes the wake eventfd and then
+returns the *ident* (or runs the *callback*) of any other fd that became
+ready in the same epoll pass — the NDK docs are explicit: "all return
+values may also imply ALOOPER_POLL_WAKE". Two such fds live on tao's
+looper: the =ndk_glue= lifecycle pipe (Start/Resume/Focused/Resized/…)
+and wry's =MAIN_PIPE= callback. Boot is exactly when both are busy, and
+the engine binds in ~20 ms on a warm store, so the =navigate()= wake
+regularly coincides with one of them. Result: the message sits in the
+channel, the loop goes back to =poll_all()= under =ControlFlow::Wait=,
+nothing else wakes it, =url()= never returns, the retry loop is stuck
+in its first iteration — splash forever, no log line after "engine
+bound on". The same race can swallow any later proxy message (an
+=eval()= carrying an invoke response, an =emit=), which is why upstream
+titled the fix "event loop hanging on first IPC call".
+
+Why the folklore works: taps and the resulting focus/IME/lifecycle
+traffic before the WebView is up shift the timing of the pipe events
+relative to the engine's bind, so the wake lands in an idle pass. It
+does not "unstick" a stuck boot; it prevents the coincidence.
+
+Upstream: tauri-apps/tao PR #1304, released in tao 0.37.0 (2026-08-21).
+Tauri 2.x (=tauri-runtime-wry= 2.11.x) pins tao =^0.35=; the only tauri
+runtime that takes 0.37 is the 3.0.0-alpha line.
+
+* Fix
+
+- [X] =mobile/vendor/tao/= — the pristine tao 0.35.3 crate tarball plus
+  the PR #1304 backport (drain the proxy channel after *every* poll,
+  not only after =Poll::Wake=), wired with =[patch.crates-io]= from
+  =mobile/src-tauri/Cargo.toml=. =mobile/vendor/README.org= documents
+  the why and the removal condition (a Tauri that depends on tao ≥ 0.37).
+- The host loop is unchanged: with the wake no longer lost, the
+  navigate/url hand-off lands on its first or second attempt as before.
+
+* Verification
+
+Same restart loop as the exit-crash fix (=docs/commands.org= →
+"Restart loop (app-lock repro)"): every run must show =engine bound on=
+*and* =webview on the engine origin (attempt N)=. A run that binds but
+never reaches the origin is this bug. Fresh-launch loop (no close in
+between; =am force-stop= then launch) covers the cold-start case the
+user actually hits. Device verification pending — the tablet was not on
+adb when the fix was written; the release APK is at
+=target/android/tendrl-0.12.2-arm64.apk= (install with =adb install -r=).
+
+* Related
+
+- [[file:fix-index.org][Fix index]] · [[file:index.org][Index]]
+- [[file:feat-mobile.org][Mobile & Android]]
+- [[file:fix-android-exit-crash.org][Android exit crash]] — the
+  close-path half of the same report
+- [[file:fix-android-boot-blocking.org][Android boot blocking]] — the
+  splash-first boot whose hand-off this makes reliable

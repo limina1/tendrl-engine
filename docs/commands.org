@@ -1553,7 +1553,11 @@ done
 Read it as: =new= empty → the launch was lost; =FORTIFY= → the old
 process crashed on exit; no =engine bound on= → boot hung before
 =server::start= returned; no =webview on the engine origin= → the
-splash → engine hand-off never landed. Healthy: every run has
+splash → engine hand-off never landed (=fix-android-lost-wake.org=:
+the navigate wake swallowed by a coincident lifecycle-pipe event —
+patched in =mobile/vendor/tao=). For the cold-start case the user hits,
+replace the =KEYCODE_BACK= line with =adb shell am force-stop $P= and
+drop the 0.5 s sleep. Healthy: every run has
 =hard exit= (from the previous close), a new pid, =engine bound on=
 and =webview on the engine origin=. For a native crash backtrace add
 =DEBUG= to the =-s= tag list.
