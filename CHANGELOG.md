@@ -1,3 +1,11 @@
+## v0.26.0 — 2026-12-06
+
+- fix(android): backport tao #1304 — drain proxy events every loop pass (stuck-on-loading boot)
+- feat(highlights drawer): mentions in the highlighter's annotation and the comment panel
+- feat(highlights drawer): coloured annotation + comment badges per highlight, totals per author
+- feat(highlights): hover says what hangs off a highlight; click opens its menu outside the reader
+- feat(mentions): NIP-27 nostr:npub mentions by kind, menus on annotations and comments, 30041 opens in the reader
+
 ## v0.25.1 — 2026-12-03
 
 - fix(reader): Enter in the highlights drawer activates the row
