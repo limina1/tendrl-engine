@@ -565,6 +565,25 @@ and tap rapidly before the loading screen. (Android. Likely the tao 0.35
 lost-wake — see the patched =mobile/vendor/tao=; verify on a cold-start loop
 before resolving.)
 
+*** Narration notification can't be stopped; audio outlives pause / close  :bug:
+:PROPERTIES:
+:reported: 2026-12-09
+:END:
+Android. Loading an audio event brings up the narration notification; the
+audio keeps playing, pause doesn't stop it, it survives closing the app,
+playback stutters and the app seems to lock up.
+*Found:* the notification's Stop (and swiping it away) only stopped
+=MediaService= — the page was never told, so the =<audio>= kept playing,
+and the player's 20 s state sync restarted the service (notification back,
+=setOngoing= while playing). Swiping tendrl out of recents left the
+foreground service holding the process and the WebView's audio.
+*Fix (fix/android-media-stop):* Stop/delete → =MediaBridge.userStop= =
+dispatch =stop= to the page, drop the service, ignore =setState= for 2 s;
+=onTaskRemoved= stops and ends the process; system pause/stop act on the
+=<audio>= element directly. *Still open:* the stutter and lock-up — suspect
+a second, orphaned player (two copies of the audio out of step); needs
+logcat on the device. Not yet device-verified.
+
 *** FIXED — remember reading state of publication / reader view              :bug:
 :PROPERTIES:
 :nevent: nevent1qqsfqsle5gg0scwdvac3e7zmy4jdj7htpfqrdhz58cex89ep4sl5nnspz3mhxue69uhhyetvv9ujumn8d96zuer9wchfvnqt
