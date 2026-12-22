@@ -64,6 +64,9 @@ docker run --rm -t \
   "$IMAGE" bash -euo pipefail -c '
     source /opt/rh/gcc-toolset-*/enable 2>/dev/null || true   # modern gcc for numkong AVX-512
     export CC=gcc CXX=g++
+    # The cached toolchain lives in the named volume, which is not on the image PATH:
+    # load it first, or every run downloads rustup-init again.
+    [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
     if ! command -v cargo >/dev/null; then
       # Download rustup-init directly with a retry loop: the ~20 MB transfer
       # gets cut off (curl error 18) often enough that one shot is flaky, and
