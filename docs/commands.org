@@ -1553,7 +1553,11 @@ done
 Read it as: =new= empty → the launch was lost; =FORTIFY= → the old
 process crashed on exit; no =engine bound on= → boot hung before
 =server::start= returned; no =webview on the engine origin= → the
-splash → engine hand-off never landed. Healthy: every run has
+splash → engine hand-off never landed (=fix-android-lost-wake.org=:
+the navigate wake swallowed by a coincident lifecycle-pipe event —
+patched in =mobile/vendor/tao=). For the cold-start case the user hits,
+replace the =KEYCODE_BACK= line with =adb shell am force-stop $P= and
+drop the 0.5 s sleep. Healthy: every run has
 =hard exit= (from the previous close), a new pid, =engine bound on=
 and =webview on the engine origin=. For a native crash backtrace add
 =DEBUG= to the =-s= tag list.
@@ -2078,6 +2082,618 @@ assistant" registers a NIP-55 signer for the assistant slot
 (=/assistant-identity/signer-register= · =signer-channel= · =sign-response=).
 Device check pending — see the plan's follow-up.
 
+* Insertions (NKBIP-01) — plan Phase 3 (branch =feat/insertions=)
+
+Spec =nips/NKBIP-01-insertions.org=; zettel =docs/zettel/feat-insertions.org=.
+
+** Tests
+
+#+begin_src bash
+cargo test --lib publication::insertion                          # anchor round-trip, slot arithmetic, fork (owner / derivative / hop-back)
+cargo test --lib test_insertion_propose_load_and_promote         # tools end to end against a temp engine
+pnpm -C web check
+#+end_src
+
+** API round-trip (scratch engine on =:3131=, throwaway keys)
+
+The user login wants an =ncryptsec=; =nak key encrypt <hex> <pw>= makes one.
+The assistant login takes a plain =nsec=.
+
+#+begin_src bash
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+curl -s -X POST $B/network/mode -H "$J" -d '{"mode":"auto"}'
+USEC=$(nak key generate); ASEC=$(nak key generate); UPK=$(nak key public $USEC); APK=$(nak key public $ASEC)
+curl -s -X POST $B/identity/login  -H "$J" -d "{\"ncryptsec\":\"$(nak key encrypt $USEC pw)\"}"; curl -s -X POST $B/identity/unlock -H "$J" -d '{"password":"pw"}'
+curl -s -X POST $B/assistant-identity/login -H "$J" -d "{\"key\":\"$(nak encode nsec $ASEC)\"}"
+PUB=$(curl -s -X POST $B/publish -H "$J" -d '{"title":"Fables","sections":[{"title":"One","content":"a","tags":[]},{"title":"Two","content":"b","tags":[]}],"tags":[],"sign":true,"broadcast":false}')
+IDX=$(echo "$PUB" | jq -r '.events[0]'); ROOT="30040:$UPK:$(echo "$IDX" | jq -r '.tags[]|select(.[0]=="d")|.[1]')"
+S1=$(echo "$IDX" | jq -r '[.tags[]|select(.[0]=="a")|.[1]][0]'); S2=$(echo "$IDX" | jq -r '[.tags[]|select(.[0]=="a")|.[1]][1]')
+# preview = the exact template; pinned = the parent version came from the local store
+curl -s -X POST $B/insertions/preview -H "$J" -d "{\"anchor\":{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"placement\":\"after\"},\"title\":\"A modern reading\",\"content\":\"…\",\"format\":\"org\",\"context\":\"rightly served\"}" \
+  | jq -c '{tags:[.event.tags[]|.[0]], placement:.anchor.placement, pinned:(.anchor.parent_event_id!=null)}'
+# sign as the user (kept local) · as the assistant (attach to §2) · front matter (parent omitted, placement before)
+I1=$(curl -s -X POST $B/insertions -H "$J" -d "{\"anchor\":{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"placement\":\"after\"},\"title\":\"A modern reading\",\"content\":\"…\",\"broadcast\":false}" | jq -r .coordinate)
+curl -s -X POST $B/insertions -H "$J" -d "{\"anchor\":{\"root\":\"$ROOT\",\"parent\":\"$S2\"},\"title\":\"Margin note\",\"content\":\"…\",\"sign_as\":\"assistant\",\"broadcast\":false}" | jq -c '{signed_as, pk:.event.pubkey[0:8]}'   # a359… ≠ user
+curl -s -X POST $B/insertions -H "$J" -d "{\"anchor\":{\"root\":\"$ROOT\",\"placement\":\"before\"},\"title\":\"Preface\",\"content\":\"…\",\"broadcast\":false}" | jq -c '{top:(.anchor.parent==.anchor.root)}'
+# the #A pass (local); author filter; the DSL twin
+curl -s -X POST $B/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '{n:(.insertions|length), query, where:[.insertions[]|.anchor.placement]}'   # 3 · after/annotation/before
+curl -s -X POST $B/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\",\"authors\":[\"$APK\"]}" | jq '.insertions|length'                                     # 1
+curl -s -X POST $B/search -H "$J" -d "{\"query\":\"A:$ROOT k:30041\",\"policy\":\"local_only\"}" | jq '.results|length'                                                            # 3
+curl -s -X POST $B/search -H "$J" -d '{"query":"k:30041 has:A count:A","policy":"local_only"}' | jq -c '.tag_counts.A[]|{value:.value[0:14],count}'
+# promotion: owner = new version (same coordinate, note at slot 1); stranger = derivative (p + E, new d); a second promote of the same note is refused
+curl -s -X POST $B/publication/fork/preview -H "$J" -d "{\"index\":\"$ROOT\",\"insertion\":\"$I1\",\"sign_as\":\"assistant\"}" | jq -c '{derivative, slot, pE:[.event.tags[]|select(.[0]=="p" or .[0]=="E")|.[0]]}'
+curl -s -X POST $B/publication/fork -H "$J" -d "{\"index\":\"$ROOT\",\"insertion\":\"$I1\",\"broadcast\":false}" | jq -c '{derivative, slot, ingested}'
+curl -s "$B/publications/$UPK/${ROOT##*:}" | jq -c '{section_count, toc:[.toc[]|.title]}'   # One · A modern reading · Two
+curl -s -X POST $B/publication/fork/preview -H "$J" -d "{\"index\":\"$ROOT\",\"insertion\":\"$I1\"}"   # {"error":…"already in the index"}
+#+end_src
+
+Mind the shell: a jq program with =\"= inside a double-quoted =-d= body is
+fine, but a jq /filter/ needs single quotes — =select(.[0]=="a")= not
+=select(.[0]==\"a\")=.
+
+** UI verification (headless chromium + CDP, see the verify skill)
+
+- A search result's click opens the *event menu*, not the reader — click
+  its "Read publication" action (=[role=dialog] button= matching
+  /Read publication/); "n Annotate" is in that same menu for any
+  30040/30041.
+- The reader opens *paged*; click the =scroll= seg button to see every
+  card at once. Tools (=button[title^="Tools"]=) → the button whose text
+  is "load annotations"; the scope toggle beside it reads =mine= /
+  =anyone= (the assistant's notes need =anyone= unless the assistant
+  identity is set on this engine). Cards = =.icard=; =.icard__cap= is the
+  placement word, =.icard__title= the title.
+- Section menu = =.continuous-section .section-menu= → =.evm__action=
+  matching /Annotate/ → =.ins-modal=; fill =#ins-title= / =#ins-body= via
+  the native value setter + =input= event; =.ins-seg__opt= by text picks
+  placement; =.ins-json-toggle= → =.ins-json= is the engine preview;
+  =.ins-btn= matching /keep local/ signs. The card list re-reads itself
+  (=app.bumpInsertions()=) — poll =.icard= count.
+- =Emulation.setDeviceMetricsOverride= *persists across scripts on the
+  same page*; clear it (or set 1280×900, =mobile:false=) before a desktop
+  capture. Under 768 px a card is its fold row (=.icard__fold=) and the
+  body — with =promote= — is =display:none= until tapped: a CDP click on a
+  hidden element lands nowhere (=out.promote= true, no preview).
+- Skin: Tools → Reading → the =.rc-toggle= reading =card= / =sticky=;
+  the card's class flips to =icard--sticky=.
+
+* MCP — the engine speaks MCP (plan Phase 4, branch =feat/engine-mcp=)
+
+=src/mcp.rs=; zettel =docs/zettel/feat-mcp.org=. Streamable HTTP on
+=/mcp=, stateless; the token is minted into =<data_dir>/mcp-token=.
+
+** Register in Claude Code (the live engine on =:3030=)
+
+#+begin_src bash
+curl -s localhost:3030/api/v1/mcp | jq -r .claude_mcp_add      # prints the exact line; or copy it from Settings → AI tools
+# → claude mcp add --transport http tendrl http://127.0.0.1:3030/mcp --header "Authorization: Bearer <token>"
+claude mcp list                                                 # tendrl … ✓ connected
+#+end_src
+
+Stdio-only harness: keep =.mcp.json= as is — =scripts/tendrl-mcp.py= is a
+shim that fetches the token from =/api/v1/mcp= and relays each line
+(=TENDRL_MCP_URL= / =TENDRL_MCP_TOKEN= override).
+
+** Tests
+
+#+begin_src bash
+cargo test --lib mcp::          # protocol (initialize / notifications / errors), policy filter, in-band tool errors, token mint, auth
+#+end_src
+
+** Protocol round-trip (scratch engine on =:3131=)
+
+#+begin_src bash
+B=localhost:3131; J='Content-Type: application/json'
+TOK=$(curl -s $B/api/v1/mcp | jq -r .token); A="Authorization: Bearer $TOK"
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $B/mcp -H "$J" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'                       # 401 without the token
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}' | jq -c '.result|{protocolVersion, s:.serverInfo.name}'
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'   # 202
+curl -s -o /dev/null -w '%{http_code}\n' $B/mcp -H "$A"                                                                            # 405 (no server stream)
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq -c '[.result.tools[].name]'         # 18 = catalog minus publish-category
+# the list follows Settings → AI tools live (POST /api/v1/ai/settings {"enabled_tools":[…]}); a disabled tool is -32602
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"add_to_context","arguments":{"title":"From MCP","content":"…"}}}' | jq -c '.result|{isError, keys:(.structuredContent|keys)}'
+curl -s $B/api/v1/context | jq -c '[.entries[]|{title,origin}]'                                                                     # the app's Context panel shows it
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_context","arguments":{}}}' | TENDRL_MCP_URL=http://localhost:3131/mcp python3 scripts/tendrl-mcp.py   # the shim
+#+end_src
+
+Note =POST /api/v1/ai/settings {"enabled_tools": null}= means "no
+change", not "reset" — send the full list to restore.
+
+** Confirm mode gates an MCP call exactly like an in-app one
+
+#+begin_src bash
+curl -s -X POST $B/api/v1/network/mode -H "$J" -d '{"mode":"confirm"}'
+curl -sN $B/api/v1/network/fetch-events > sse.log &
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"fetch_from_relays","arguments":{"query":"k:30040 limit:1"}}}' &   # blocks
+grep -o 'op-[a-z0-9-]*' sse.log | head -1          # the intent ("AI relay search: k:30040 limit:1") — the app shows the modal
+curl -s -X POST $B/api/v1/network/fetch-confirm -H "$J" -d '{"operation_id":"<op>","approved":false}'
+# the blocked call returns {"approved":false,"note":"The user declined the relay fetch; use local results instead."}
+#+end_src
+
+** Fan-out (nostrdb mutex under parallel tool calls)
+
+16 concurrent =search_events= over =/mcp= against a small local store
+(2026-09-17): every call 200, slowest 8 ms, whole batch 25 ms wall vs a
+3 ms single call — the process-wide nostrdb read lock serializes but
+does not queue visibly at this size. Re-measure on a 40k-note store
+before bounding anything:
+
+#+begin_src bash
+seq 1 16 | ( time xargs -P 16 -I{} curl -s -o /dev/null -w '%{http_code} %{time_total}\n' -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{"name":"search_events","arguments":{"query":"k:30041","limit":50}}}' ) 2>&1 | sort | uniq -c
+#+end_src
+
+* Annotation requests + annotate mode (plan Phase 5, branch =feat/zettel-bubble=)
+
+=src/requests.rs=, =src/api/requests.rs=; decision
+=docs/zettel/decision-requests-are-events.org=; the answering loop is the
+=/tendrl-requests= skill (=docs/skills/tendrl-requests/SKILL.md=, symlinked
+into =.claude/skills/= on this machine).
+
+** Tests
+
+#+begin_src bash
+cargo test --lib requests::                                    # record, 30041 request template, read-back, answer pointer, store
+cargo test --lib test_annotation_requests_unsigned_and_signed  # unsigned → answered by hand; signed 30041 → load role=request → note with `request` → answered derived; ev_… from the event alone
+#+end_src
+
+** API + MCP round-trip (scratch engine on =:3132=, fresh data dir)
+
+A signed request is a kind-30041 annotation on the section, signed by the
+*user* (=t: annotation-request=, =scope= / =output= / =context= / =style=
+tags, anchored =A=/=a=/=e= like any insertion). An answer is an ordinary
+insertion carrying =["request", <request coordinate>]=; a signed request
+is *answered iff* a local 30041 points at it — derived, not recorded.
+
+#+begin_src bash
+B=localhost:3132; J='Content-Type: application/json'; TOK=$(curl -s $B/api/v1/mcp | jq -r .token); A="Authorization: Bearer $TOK"
+# user identity for signing: nak key encrypt <hex> pw → ncryptsec, then unlock
+curl -s -X POST $B/api/v1/identity/unlock -H "$J" -d '{"ncryptsec":"'"$NCRYPT"'","password":"pw"}' | jq -c '{pubkey:(.pubkey|.[0:8]), unlocked}'
+# unsigned (default) — needs no identity; the parent version is pinned from the store
+RQ=$(curl -s -X POST $B/api/v1/annotations/requests -H "$J" -d "{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"task\":\"derive the moral two ways\",\"scope\":[\"section\",\"web\"],\"output\":\"kasten\"}"); echo "$RQ" | jq -c '{id,status,scope,output}'
+# signed: a 30041 annotation on the section by the user — local unless "broadcast":true; the record gains `coordinate`
+SG=$(curl -s -X POST $B/api/v1/annotations/requests -H "$J" -d "{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"task\":\"history of the moral\",\"context\":\"a sufficient recompense\",\"sign\":true}"); echo "$SG" | jq -c '{id, coordinate, kind:.event.kind, t:[.event.tags[]|select(.[0]=="t")|.[1]], A:[.event.tags[]|select(.[0]=="A")|.[1][0:12]], output:[.event.tags[]|select(.[0]=="output")|.[1]]}'
+RC=$(echo "$SG" | jq -r .coordinate)
+# the reader's load pass tags it role=request (no client tag reading)
+curl -s -X POST $B/api/v1/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '.insertions[]|{role, request, title:(.event.tags[]|select(.[0]=="title")|.[1])}'
+curl -s "$B/api/v1/annotations/requests?root=$ROOT&status=open" | jq -c '{count, open, ids:[.requests[].id]}'
+# what the agent does (here by hand over /mcp): list → write WITH `request` → (close the record)
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_requests","arguments":{}}}' | jq -c '.result.structuredContent|{count, requests:[.requests[]|{id, coordinate, task}]}'
+NOTE=$(curl -s -X POST $B/mcp -H "$J" -H "$A" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"propose_insertion\",\"arguments\":{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"title\":\"Gauss and Legendre\",\"content\":\"1805, 1809.\",\"request\":\"$RC\"}}}" | jq -r .result.structuredContent.coordinate)
+# answered flips from the pointer alone; the note loads with request = the request coordinate
+curl -s "$B/api/v1/annotations/requests?root=$ROOT&status=all" | jq -c '.requests[]|{id, status, coords:(.answer.coordinates // [])}'
+curl -s -X POST $B/api/v1/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '.insertions[]|select(.request)|{role, request:(.request|.[0:20])}'
+# the unsigned record is still closed by hand (no event is signed here)
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"answer_request\",\"arguments\":{\"request_id\":\"$(echo $RQ | jq -r .id)\",\"summary\":\"One note.\",\"coordinates\":[\"$NOTE\"]}}}" | jq -c '.result.structuredContent|{status, by:(.answer.by|.[0:8])}'
+# delete the record behind the signed one — it still lists, from the event alone (ev_… id)
+curl -s -X DELETE $B/api/v1/annotations/requests/$(echo "$SG" | jq -r .id) | jq -c .
+curl -s "$B/api/v1/annotations/requests?root=$ROOT&status=all" | jq -c '.requests[]|{id, status, coordinate:(.coordinate // null|tostring|.[0:20])}'
+#+end_src
+
+Gotcha (fixed 2026-09-17): an =enabled_tools= allowlist saved by Settings →
+AI tools used to freeze the catalog — tools added in a later build came up
+disabled (=-32602 not enabled= over MCP). The config now also records
+=known_tools=; a catalog tool the saved list never saw gets its default.
+
+** UI
+
+Tools → *annotate mode* (no identity needed; highlight mode wins when both
+are on) → select a passage → the capture card reads "annotate mode — this
+passage becomes the request's context" with *ask for notes →* → the window
+(=.rq-modal=): anchor chips, the ask, optional title, scope chips, notes |
+kasten, the excerpt, *sign as an annotation (kind 30041)* (+ *also
+broadcast*), earlier requests here with their answers (coordinates open
+the notes). On the page a request renders as a request card (*menu* opens
+the signed 30041; *delete* / *reopen* only for a record); a note written
+for it wears an "↳ answers …" chip that opens the request. The event
+menu's *q Ask* is the click door. CDP: select via a =Range= over a text node
+inside =.continuous-section= then dispatch a =mouseReleased=; the popover's
+=aria-label= flips to "Ask for notes about this passage".
+
+** Styles (writing styles as kind-30078 events)
+
+#+begin_src bash
+B=localhost:3131; J='Content-Type: application/json'
+curl -s -X POST $B/api/v1/styles -H "$J" -d '{"title":"Equations and code, built up","content":"Each section: the formula first, then the same step as code, then one paragraph of meaning.","sign_as":"assistant"}' | jq -c '{coordinate, title}'
+curl -s $B/api/v1/styles | jq -c '{count, titles:[.styles[].title]}'
+# a request that names it; the agent sees the text as style_instructions; answered notes carry ["style", coord]
+STY=$(curl -s $B/api/v1/styles | jq -r '.styles[0].coordinate')
+curl -s -X POST $B/api/v1/annotations/requests -H "$J" -d "{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"task\":\"derive it\",\"style\":\"$STY\"}" | jq -c '{style, style_title}'
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_requests","arguments":{}}}' | jq -c '.result.structuredContent.requests[0]|{style, style_instructions:(.style_instructions|.[0:40])}'
+curl -s -X POST $B/api/v1/search -H "$J" -d "{\"query\":\"style:$STY\",\"policy\":\"local_only\"}" | jq '.count'   # every note written in it
+#+end_src
+
+** Live store stream
+
+#+begin_src bash
+curl -sN localhost:3131/api/v1/store/events &                      # {"type":"ingested",kind,id,coordinate,roots,addrs} / {"type":"request",id,root,parent,status}
+# write a note over MCP from another shell → the open reader shows the card without a click (≈0.5 s); CDP check in scratchpad cdp/live-check.mjs
+#+end_src
+
+* Annotations ledger — verify (plan Phase 5d, branch =feat/annotations-ledger=)
+
+Contract =docs/annotations-ledger-contract.org= (replaces the table
+contract); prototype =docs/prototypes/annotations-ledger.html= (artifact
+=8ZTGgiDa6RPZGpRdWCWRkn= v5); zettel
+=docs/zettel/feat-annotations-table.org=; seed
+=scripts/verify/annotations-ledger-seed.sh=; harness
+=scripts/verify/annotations-ledger.mjs= (Node ≥22, no deps — the CDP
+driver pattern: fetch =/json=, =Runtime.evaluate=, =Page.captureScreenshot=,
+=Input.dispatchMouseEvent=, a device-metrics override that *persists
+across scripts* on the same page). The old =annotations-table.mjs= is
+gone with the canvas it drove.
+
+** Build + scratch engine on =:3131= (fresh data dir; never the live =:3030=)
+
+#+begin_src bash
+pnpm -C web build && cargo build                       # the SPA embeds at compile time (debug serves web/build from disk)
+cat > /tmp/verify-ledger.toml <<'EOF'
+timeout_ms = 8000
+initial_relays = ["wss://theforest.nostr1.com"]
+[embedding]
+enabled = false
+[database]
+data_dir = "/tmp/verify-ledger-data"
+EOF
+rm -rf /tmp/verify-ledger-data
+./target/debug/tendrl-engine -c /tmp/verify-ledger.toml --port 3131 > /tmp/verify-ledger-engine.log 2>&1 &
+sleep 4; curl -s localhost:3131/health
+#+end_src
+
+** Seed: 3 sections · every row kind the ledger shows
+
+One script lays it all down and prints the ids as shell assignments —
+notes by two keys (attach · after · front matter), a notes request
+answered by the assistant, a vocabulary request answered by two
+assistant definitions, an OPEN ask, a kasten request answered by a
+bundle (=POST /insertions/bundle=; a plain note if the bundle path
+refuses), two kind-1111 replies on the owner's §1 note
+(=POST /discussions/comment= with =root: {address: <note coordinate>}=,
+relays pinned to theforest), and one OPEN 818 from a requester key (the
+foreign relink of both definitions, =merge-review.sh='s staging). The
+owner is logged back in at the end with the engine signing source
+pinned (a fresh browser profile would otherwise flip it to nip07 —
+see "Hand-answer" below).
+
+#+begin_src bash
+eval "$(PORT=3131 scripts/verify/annotations-ledger-seed.sh)"    # ROOT IDX S1 S2 S3 N1 VQ ASK MR USEC
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+# what the engine says before the GUI (the seed prints the same two lines on stderr)
+curl -s -X POST $B/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\",\"counts\":true,\"replies\":true}" \
+  | jq -c '{n:(.insertions|length), roles:([.insertions[].role]|group_by(.)|map({(.[0]):length})|add), replies, by:(.counts.by_author|length)}'
+#   → roles {note:5 (or 6), request:4, definition:2, bundle:1, ask:1} · replies {<N1>: 2} · by 2
+curl -s "$B/annotations/requests?root=$ROOT&status=all" | jq -c '[.requests[]|{output, status}]'   # notes/vocabulary/kasten answered · ask open
+[ -n "$MR" ] && curl -s "$B/merge-requests?role=owner&status=open" | jq -c '[.requests[]|{id, status}]'   # the 818, open
+#+end_src
+
+** The harness (headless chromium on =:9333=)
+
+#+begin_src bash
+chromium --headless=new --remote-debugging-port=9333 --no-sandbox --user-data-dir=/tmp/cdp-ledger-profile about:blank > /tmp/cdp-ledger.log 2>&1 &
+sleep 3
+node scripts/verify/annotations-ledger.mjs --root "$ROOT" --search "id:$IDX" --out /tmp/ledger-shots
+# PASS/FAIL per check, exit 1 on any FAIL; screenshots numbered in --out. Checks, in order:
+#   app-open · search-result · reader-open                        (the driver: first-run modals, search → event menu → Read publication, scroll view)
+#   table-button · table-split                                    (Tools → .ins-table → .pane__body--reader AND .pane__body--annotations .abuf[data-root])
+#   group-modes · group-{section,author,kind,time} · answers-nest (.seg--group button[data-group] → .gh / .row counts; .row.child under requests)
+#   facet-by · facet-off                                          (.facet--who .bar click → .spell__input contains by:, rows shrink; again → cleared)
+#   row-expand · thread-visible · reply-sign                      (a note .row → .xb → .thread; .replybox textarea + .replybox__sign → .reply grows, .row__sub--rep)
+#   answer-ask-window · answer-ask                                (the open ask's .act--answer → .rq-modal .rq-term__fixed → .rq-def → .rq-btn--sign → closes → .row.child, waiting flag gone)
+#   define-term-window · define-term                              (the answered vocabulary row's .act--answer → select.rq-term__pick → "+ another term…" → .rq-term__new + .rq-def → sign → a new .row[data-kind=def])
+#   relink-opens · relink-closes                                  (a def row's .act--relink → .rl-modal; Esc)
+#   review-in-reader-leaf · review-parts · review-back            (the ⑂ row's .act--review → .mr[data-mr] in the reader's leaf, .rv__sum/.rvfoot; .pane-head__back → the reader)
+#   reader-strip · stub-opens-card · row-reveal                   (.strip .stub per section; a stub → .icard/.rcard; its .icard__row "≡ row" → the ledger's .row.x)
+#   hover-anchor · anchor-scroll                                  (mouseMoved over a .row → .section.anchor-hot; the largest .row__anc → reader scrollTop changes)
+#   mobile · mobile-facets-scroll                                 (390×844 → .abuf.phone, rows, no .seg--view; .facets overflow-x)
+# --keep-mobile leaves the 390×844 override in place (it persists across scripts on the page); --port / --cdp / --search / --root / $PORT / $ROOT override the defaults.
+#+end_src
+
+Not scripted (by hand after the tracks merge): =j=/=k=/=Enter=/=g=/=n= on
+the focused ledger; the detail pane on a wide (unsplit) ledger; the
+board view; "define them myself ▸" from vocabulary mode with marked
+words; "note in reply ▸" → the composer with the "↩ in reply to" chip →
+a row wearing "↩ <title>"; an MCP =propose_insertion= landing as a =.new=
+row without a click; the verdict staying on the review after merge.
+
+** Teardown (exact process name + port — never =pkill -f= with the pattern in the same shell)
+
+#+begin_src bash
+pgrep -a -x tendrl-engine | awk '/--port 3131/ {print $1}' | xargs -r kill
+pgrep -a -x chromium | awk '/remote-debugging-port=9333/ {print $1}' | xargs -r kill
+#+end_src
+
+* Vocabulary request (plan Phase 5c step 1, branch =feat/vocab-request=)
+
+A request whose =output= is =vocabulary=: the words the user highlighted
+in the section travel as =term= tags, the task is *generated* by the
+engine (=requests::vocabulary_task=) — "define these words in the context
+of these events: a, b" (none → "find the words these events use but never
+define, and define them in their context") — and the answer is one
+definition insertion per term (=t: definition=). =/preview= returns the
+unsigned 30041 the create path would sign (the modal renders it live).
+
+** Live: scratch engine + CDP harness (ran 2026-09-24, 15/15)
+
+#+begin_src bash
+pnpm -C web build && cargo build
+# scratch config as in "Annotations table — verify" (port 3131, fresh data dir, test relay only)
+./target/debug/tendrl-engine -c /tmp/verify-vocab.toml --port 3131 > /tmp/verify-vocab-engine.log 2>&1 &
+PORT=3131 scripts/verify/vocab-request-seed.sh > /tmp/seed.env; source /tmp/seed.env   # logs a fresh user in, ingests "On Method" (3 sections), prints ROOT / S1 / IDX
+chromium --headless=new --remote-debugging-port=9333 --no-sandbox --user-data-dir=/tmp/cdp-vocab about:blank &
+node scripts/verify/vocab-request.mjs --root "$ROOT" --search "id:$IDX" --out /tmp/vocab-shots
+# checks: app-open · search-result · reader-open · reader-sections · annotate-mode · capture-card (a Range + document mouseup)
+#         · modal-open · modal-vocabulary · words-rendered (.rq-word) · mark-phrase (CDP drag over two words) · generated-line (.rq-gen)
+#         · preview-terms (.rq-preview__pre has "term", the phrase, annotation-request, "vocabulary") · unmark-click · sign-local · request-listed
+#+end_src
+
+** API
+
+#+begin_src bash
+cargo test --lib requests::            # vocabulary_task, term tags round-trip
+B=localhost:3131; J='Content-Type: application/json'
+# preview: the unsigned event, nothing persisted — content is generated, one term tag per word
+curl -s -X POST $B/api/v1/annotations/requests/preview -H "$J" -d "{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"output\":\"vocabulary\",\"terms\":[\"incommensurability\",\"epistemological anarchism\"],\"scope\":[\"section\",\"web\"]}" | jq -c '{content:.event.content, terms:[.event.tags[]|select(.[0]=="term")|.[1]], output:[.event.tags[]|select(.[0]=="output")|.[1]], task:.request.task}'
+# create (unsigned record; add "sign":true for the 30041) — same builder, so it matches the preview
+RQ=$(curl -s -X POST $B/api/v1/annotations/requests -H "$J" -d "{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"output\":\"vocabulary\",\"terms\":[\"incommensurability\"]}"); echo "$RQ" | jq -c '{id, output, terms, task}'
+curl -s "$B/api/v1/annotations/requests?root=$ROOT&status=open" | jq -c '.requests[]|{id, output, terms}'
+# a typed task is kept; an empty term list yields the "find the words…" task
+curl -s -X POST $B/api/v1/annotations/requests/preview -H "$J" -d "{\"root\":\"$ROOT\",\"output\":\"vocabulary\"}" | jq -r .event.content
+# the agent sees `output` + `terms` and writes one definition per term
+curl -s -X POST $B/mcp -H "$J" -H "$A" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_requests","arguments":{}}}' | jq -c '.result.structuredContent.requests[]|{id, output, terms}'
+#+end_src
+
+** Hand-answer mode — live (ran 2026-09-24: 6/6)
+
+#+begin_src bash
+PORT=3131 scripts/verify/vocab-request-seed.sh > /tmp/seed.env; source /tmp/seed.env
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+curl -s -X POST $B/identity/use -H "$J" -d '{"source":"engine"}'        # a browser profile that never chose a source flips the engine to nip07 — pin it
+curl -s -X POST $B/annotations/requests -H "$J" -d "{\"root\":\"$ROOT\",\"parent\":\"$S1\",\"output\":\"vocabulary\",\"terms\":[\"newcomer\",\"the consistency condition\"],\"sign\":true}" | jq -c '{id, status}'
+node scripts/verify/vocab-answer.mjs --search "id:$IDX" --out /tmp/vocab-answer-shots   # request card → .rcard__mini--answer → .rq-entries (2 .rq-entry[data-kind=definition], terms prefilled) → bodies → .rq-answer-sign ×2 (“sure? sign 2 events”) → window closes
+curl -s -X POST $B/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '[.insertions[]|select(.role=="definition")|{term, by:(.event.pubkey|.[0:8]), request:(.request!=null)}]'   # 2 rows by the OWNER's key, request pointer set
+curl -s "$B/annotations/requests?root=$ROOT&status=all" | jq -c '[.requests[]|{output, status}]'                                                                                      # answered
+#+end_src
+
+* Definitions — live (ran 2026-09-24: API 8/8, GUI harness 8/8 on a fresh seed)
+
+#+begin_src bash
+# after the vocabulary seed (ROOT / S1 / IDX in the env):
+PORT=3131 scripts/verify/vocab-definitions.sh       # request signed → 2 definitions (role: definition) → load roles/terms → glossary preview/publish/remove → refuses a plain note
+node scripts/verify/vocab-definitions.mjs --root "$ROOT" --search "id:$IDX" --out /tmp/def-shots
+# reader-open · definition-cards (.badge.def = unpromoted definitions) · answers-chips · promote-preview (.icard__promote) · promote-event-preview (.icard__wire-pre)
+# · promote-signed (armed sign · promote) · glossary-in-reader (the reader's collapsed .cv-index row “▸ Glossary · N items”) · engine-says-promoted (+1)
+#+end_src
+
+** Definitions (plan Phase 5c step 2, branch =feat/vocab-definitions=)
+
+A definition is a 30041 insertion with =role: definition= (=t:
+definition=, =title= = the term); the load pass tags it =role:
+definition= with its =term=. Promotion is *per event* into the signer's
+glossary bundle — a 30040 (=d= = =<root d>-glossary=, =t: glossary=, the
+bundle anchor set) whose =a= tags are the promoted definitions; the
+owner's index gets a new version (same =d=) with =a → glossary= in the
+appendix slot, dropped again when the glossary empties. A non-owner
+only writes the glossary (folding it into someone else's index is step
+4's merge request). The =#A= pass now loads 30040 bundles too (it only
+said so in its DSL before).
+
+#+begin_src bash
+cargo test --lib -- --test-threads=4 insertion glossary definition   # pure fns + the end-to-end handler test
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+# two definitions on §1, as the assistant (or drop sign_as for the user)
+D1=$(curl -s -X POST $B/insertions -H "$J" -d "{\"anchor\":{\"root\":\"$ROOT\",\"parent\":\"$S1\"},\"role\":\"definition\",\"title\":\"newcomer\",\"content\":\"The theory that arrives second…\",\"sign_as\":\"assistant\",\"broadcast\":false}" | jq -r .coordinate)
+D2=$(curl -s -X POST $B/insertions -H "$J" -d "{\"anchor\":{\"root\":\"$ROOT\",\"parent\":\"$S1\"},\"role\":\"definition\",\"title\":\"consistency condition\",\"content\":\"The rule that…\",\"sign_as\":\"assistant\",\"broadcast\":false}" | jq -r .coordinate)
+curl -s -X POST $B/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '.insertions[]|{role, term, promoted, glossary}'
+# promote one (the user owns $ROOT here): preview = glossary + index templates, then publish (local until broadcast)
+curl -s -X POST $B/insertions/glossary/preview -H "$J" -d "{\"root\":\"$ROOT\",\"add\":[\"$D1\"]}" | jq -c '{owner, promoted, glossary_coordinate, index_a:[.index.tags[]?|select(.[0]=="a")|.[1]], note}'
+curl -s -X POST $B/insertions/glossary -H "$J" -d "{\"root\":\"$ROOT\",\"add\":[\"$D1\"]}" | jq -c '{glossary_coordinate, promoted, index:(.index!=null), ingested}'
+curl -s -X POST $B/insertions/load -H "$J" -d "{\"root\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '.insertions[]|select(.role=="definition" or .role=="bundle")|{role, term, promoted, glossary, children}'   # D1 promoted → glossary coord; the bundle row lists it
+# take it out again: empty glossary republished, the index's a → glossary removed
+curl -s -X POST $B/insertions/glossary -H "$J" -d "{\"root\":\"$ROOT\",\"remove\":[\"$D1\"]}" | jq -c '{promoted, index:(.index!=null)}'
+# refusals: a plain section is not a definition; a 30040 cannot be added
+curl -s -X POST $B/insertions/glossary/preview -H "$J" -d "{\"root\":\"$ROOT\",\"add\":[\"$S1\"]}" | jq -r .error
+#+end_src
+
+* Relink — live (ran 2026-09-24: API 8/8, GUI 10/10)
+
+#+begin_src bash
+# fresh seed (§3 now uses "the consistency condition" in its body; §1 only in its heading, which is protected) + definitions:
+PORT=3131 scripts/verify/vocab-request-seed.sh > /tmp/seed.env; source /tmp/seed.env; export ROOT S1
+PORT=3131 scripts/verify/vocab-definitions.sh | tee /tmp/defs.out; source <(grep -E '^(D1|D2)=' /tmp/defs.out); export D1 D2
+PORT=3131 scripts/verify/vocab-relink.sh                          # preview: 2 sections · 1 hunk each · §2 unchanged → publish (+ glossary add) → refs + a tags in the signed §1 → second preview 0 hunks → 400 when nothing is left
+node scripts/verify/vocab-relink.mjs --search "id:$IDX" --out /tmp/relink-shots   # request card “relink 2 terms ▸” → .rl-modal (.rl-diff ×3 incl. the index block, .rl-ref ×2, tags row, .rl-wire__pre, 2 checkboxes) → armed “sure? sign 2 sections” → 2 .nd-ref links in the reader → hover .nd-preview shows the definition's first sentence
+# the GUI harness consumes the unrelinked state: seed again before the API script (or the reverse)
+#+end_src
+
+* Relink (plan Phase 5c step 3, branch =feat/vocab-relink=)
+
+Your own publication: every section whose text uses a defined term gets a
+*new version under the same =d=* with the first occurrence rewritten as
+={{ref:<definition coordinate>|term as written}}= and one =a= tag per
+definition (=nostrdown::link_terms=, engine-side; code, headings, native
+links and existing tokens are never touched). Optionally the same publish
+promotes definitions into the glossary. A stranger gets the preview (the
+diff) but not the publish — that is the derivative + kind-818 path (step 4).
+
+#+begin_src bash
+cargo test --lib -- --test-threads=4 nostrdown::tests::link_terms relink test_relink_own_publication   # pure + handler-level
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+# after the "Definitions (step 2)" recipe: two definitions on $ROOT by the owner's assistant, or write them with role: definition
+# preview — sections that change (hunks with line_before / line_after, tags_added, the unsigned template), unchanged, skipped
+curl -s -X POST $B/publication/relink/preview -H "$J" -d "{\"root\":\"$ROOT\"}" | jq -c '{owner, hunks:.hunk_count, changed:[.sections[]|{coordinate, n:(.hunks|length), added:.tags_added}], unchanged, skipped, note}'
+curl -s -X POST $B/publication/relink/preview -H "$J" -d "{\"root\":\"$ROOT\"}" | jq -r '.sections[0].hunks[]|"- "+.line_before+"\n+ "+.line_after'
+# publish (owner; sign_as user by default; local until broadcast) — optionally promote in the same call
+RL=$(curl -s -X POST $B/publication/relink -H "$J" -d "{\"root\":\"$ROOT\",\"glossary\":{\"add\":[\"$D1\"]}}"); echo "$RL" | jq -c '{owner, hunk_count, sections:[.sections[].coordinate], index:(.index!=null), glossary:(.glossary!=null), promoted}'
+# the stored section now carries the refs + a tags; the reader resolves them sibling-first, then as direct pointers
+curl -s "$B/events/$(echo "$RL" | jq -r '.sections[0].event.id')" | jq -c '{content, a:[.tags[]|select(.[0]=="a")|.[1]]}'
+# idempotent: a second preview reports no hunks (refs are protected spans)
+curl -s -X POST $B/publication/relink/preview -H "$J" -d "{\"root\":\"$ROOT\"}" | jq -c '{hunk_count, unchanged:(.unchanged|length)}'
+# a stranger: the diff, owner:false, and publish → 400
+* Merge requests — live (ran 2026-09-24: two-key API 14/14)
+
+#+begin_src bash
+# fresh engine + seed (the seed now prints USEC, the owner's key, so a check can log the owner back in — single identity slot):
+PORT=3131 scripts/verify/vocab-request-seed.sh > /tmp/seed.env; source /tmp/seed.env; export ROOT S1 IDX USEC
+PORT=3131 scripts/verify/merge-requests.sh
+# requester logs in → foreign relink preview: owner:false, derivative sections (E · p · a), index′ a-list, the 818 template (a root · e base · e … source placeholder · p owner),
+# destination set (hint + mine only on a scratch engine: no 10002, no provenance → not deliverable + note) → publish local → 818 source = index′ id → requester lists it open,
+# notifications `mine` has it, requester react → 403 → owner re-login → notifications `acts` shows "sent a merge request on On Method" → owner declines with a reason → status declined
+#+end_src
+
+* Merge requests (plan Phase 5c step 4, pure + routing; branch =feat/merge-requests=)
+
+Kind-818 merge requests on publications (=src/publication/merge_request.rs=:
+template · parse · status from the owner's newest kind-7 · =fork_section= ·
+=destination_set=) and the two read endpoints (=src/api/merge_requests.rs=).
+Publishing a derivative + 818 and the owner's merge / decline come with the
+relink work; nothing here signs.
+
+#+begin_src bash
+cargo test --lib -- --test-threads=4 merge_request      # 6: round-trip, 30818 fidelity, status newest-wins, fork_section, destination set, the list + destinations handlers
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+# where an ask to the owner of $ROOT goes — inbox (their kind-10002 read relays) ∪ found-on (nostrdb provenance) ∪ hints ∪ my write relays, each with reasons
+curl -s -X POST $B/merge-requests/destinations -H "$J" -d "{\"target\":\"$ROOT\",\"policy\":\"local_only\"}" | jq -c '{deliverable, inbox_known, provenance_known, note, d:[.destinations[]|[.url, (.reasons|join("+"))]]}'
+# NOTE: an event ingested through POST /ingest carries no provenance — only a relay fetch or a broadcast (record_event_relay) does — so a
+# seeded scratch publication reports provenance_known: false; policy local_first would pull the owner's 10002 through the indexer composition (Confirm-gated).
+# the local 818s that concern me (owner: p = me or target mine · requester: authored by me), status from the owner's newest + / -
+curl -s "$B/merge-requests?role=all&status=all" | jq -c '.requests[]|{id:(.id|.[0:8]), role, status, target, source:(.source|.[0:8]?)}'
+#+end_src
+
+** Foreign relink → derivative + kind 818 → the owner's verdict (step 4b)
+
+A stranger's relink is never a new version of the owner's events: it is a
+*derivative* (index′ + the changed sections′ under the stranger's key,
+=E=/=p= back-pointers, the relinked content + its =a= tags) plus one
+kind-818 addressed to the owner whose =e … source= is the signed index′.
+The 818 goes to the destination set (owner's inbox ∪ where the target was
+found ∪ hints ∪ mine), the derivative to your publish set; both local until
+broadcast. The owner answers with a kind-7 (=+= merged, =-= declined);
+anyone else gets 403.
+
+#+begin_src bash
+cargo test --lib -- --test-threads=4 test_relink_foreign_publication derivative_index     # handler-level + pure
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+# two keys: the OWNER made the publication (seed as usual), the USER is a stranger who logs in afterwards
+USEC2=$(nak key generate); curl -s -X POST $B/identity/login -H "$J" -d "{\"ncryptsec\":\"$(nak key encrypt $USEC2 pw)\"}"; curl -s -X POST $B/identity/unlock -H "$J" -d '{"password":"pw"}'
+# preview: owner:false, the diff, and `derivative` = index′ / sections′ / the 818 (source row is a placeholder) / destinations with reasons
+curl -s -X POST $B/publication/relink/preview -H "$J" -d "{\"root\":\"$ROOT\"}" | jq -c '{owner, note, sections:[.derivative.sections[]|{original, coordinate, E:[.template.tags[]|select(.[0]=="E")|.[1]]}], index:[.derivative.index.tags[]|select(.[0]=="a")|.[1]|split(":")[2]], mr:.derivative.merge_request.tags, deliverable:.derivative.destinations.deliverable, dest:[.derivative.destinations.destinations[]|{url, reasons}]}'
+# publish (local): three kinds land — 30041′, 30040′, 818 — the original is untouched
+RL=$(curl -s -X POST $B/publication/relink -H "$J" -d "{\"root\":\"$ROOT\",\"broadcast\":false}"); echo "$RL" | jq -c '{owner, index:.derivative.index_coordinate, sections:[.derivative.sections[].coordinate], mr:.merge_request.id, source:[.merge_request.event.tags[]|select(.[0]=="e" and .[3]=="source")|.[1]]}'
+# broadcast: `destinations` (the Confirm modal's edited list) routes the 818; without it, only a deliverable set is used, else 400 with the routing note
+curl -s -X POST $B/publication/relink -H "$J" -d "{\"root\":\"$ROOT\",\"broadcast\":true,\"destinations\":[\"wss://theforest.nostr1.com\"]}" | jq -c '{mr:.merge_request.id, used:.merge_request.destinations_used, results:.merge_request.broadcast_results}'
+# both sides list it open
+MR=$(echo "$RL" | jq -r .merge_request.id)
+curl -s "$B/merge-requests?role=requester" | jq -c '.requests[]|{id:.id[0:8], status, role, target}'
+# the owner's verdict (log the owner back in first): + merged · - declined; a stranger → 403
+curl -s -X POST $B/merge-requests/react -H "$J" -d "{\"id\":\"$MR\",\"verdict\":\"+\",\"reason\":\"thanks\"}" | jq -c '{status, id:.id[0:8], relays_used}'
+curl -s "$B/merge-requests?role=owner&status=all" | jq -c '.requests[]|{id:.id[0:8], status, verdict:(.verdict.content)}'
+#+end_src
+
+* Merge-request review — live (ran 2026-09-24: API 14/14, GUI 11/11)
+
+#+begin_src bash
+# fresh engine + seed (owner); the API script builds its own 818 (assistant definitions → a requester's foreign relink), then:
+PORT=3131 scripts/verify/merge-review.sh     # requester reads the diff but merge → 403 · owner diff: 2 replaced sections + the glossary added at slot 3, added lines carry {{ref:, next versions keep the owner's d,
+                                             # definitions with promoted_in_source · the reader's load pass lists the 818 as role: ask · notifications: open act → merge (2 sections + index signed under the owner's d, kind-7 +)
+                                             # → notifications done, status merged, the requester's `mine` says merged
+# GUI: seed a second publication, stage an OPEN 818 (definitions → requester relink → owner re-login), then
+node scripts/verify/merge-review.mjs --out /tmp/review-shots   # 🔔 "1 ask" → notifications → review the diff ▸ → .mr[data-status=open][data-role=owner] (header applies cleanly · the ask · index block: + a → Glossary, replaced rows
+                                                               # · 2 added lines with tinted refs · event preview · .mr-agent slot) → armed "sure? sign 3 next versions · react + · broadcast" → ✓ merged, buttons gone → notifications done
+#+end_src
+
+* Notifications — live (ran 2026-09-24: API 7/7, GUI 7/7)
+
+#+begin_src bash
+# after the seed (owner logged in):
+DATA_DIR=/tmp/verify-vocab-data PORT=3131 scripts/verify/notifications.sh   # prefs defaults (3 fixed acts on) → nak: a 9802 on my §1, a 1111 on my root, a stray 7 → activity empty by default → PUT 9802 count + 1111 list → both listed, counts (0,1,1), stray 7 ignored, notifications.json 0600, a fixed row refuses off
+node scripts/verify/notifications.mjs --out /tmp/notif-shots                   # .pill--notif "🔔 0 asks · 1 new" → click → notifications buffer (asks · activity · mine; highlight + comment rows) → settings › notifications ▸ → .notif-row--fixed ×3 checked+disabled, 6 optional, 9802 reflects count → toggling 9735 PUTs
+#+end_src
+
+* Notifications (plan Phase 5c step 5, branch =feat/notifications=)
+
+What is for you, under the kinds you chose: the engine's rule table
+(=src/notifications.rs= =RULES=, one "addressed to me" tag rule per kind),
+preferences in =<data_dir>/notifications.json= (never an event), and
+=GET /api/v1/notifications= run over the local store. Asks (818 · 7 on
+my 818 · a signed request on my publication) are fixed; the rest is
+activity the user switches on, each either =count= (the modeline number)
+or =list=. Kind-818 =status= / =verdict= stay =null= until
+=publication::merge_request= (feat/merge-requests) is merged in.
+
+#+begin_src bash
+cargo test --lib -- --test-threads=4 notifications    # 7 unit (every rule + prefs round trip) + 1 handler-level
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+# a logged-in user (see the vocabulary seed) is "me"; ME = its hex pubkey, S1 = one of my section coordinates
+curl -s $B/notifications/prefs | jq -c '.rules[]|{key, on, how, act, fixed}'          # acts on + fixed; 1111/9802/7/9735/30045/any-p off
+curl -s $B/notifications | jq -c '{acts:(.acts|length), activity:(.activity|length), mine:(.mine|length), counts}'
+# someone highlights my section (nak blocks on an open stdin — close it)
+OSEC=$(nak key generate)
+nak event -k 9802 -t a="$S1" -t p="$ME" -c "the burden is on the newcomer" --sec $OSEC < /dev/null > /tmp/hl.json
+curl -s -X POST $B/ingest -H 'Content-Type: application/x-ndjson' --data-binary @/tmp/hl.json
+curl -s $B/notifications | jq -c '.activity|length'                                    # 0 — 9802 is off
+curl -s -X PUT $B/notifications/prefs -H "$J" -d '{"entries":{"9802":{"on":true,"how":"count"},"1111":{"on":true,"how":"list"}}}' | jq -c '.rules[]|select(.key=="9802" or .key=="1111")|{key,on,how}'
+curl -s $B/notifications | jq -c '{activity:[.activity[]|{key, summary, anchor}], counts}'   # 1 · "npub1… highlighted §<title> of <root title>" · activity_count 1
+curl -s -X PUT $B/notifications/prefs -H "$J" -d '{"entries":{"818":{"on":false}}}' | jq -c '.rules[]|select(.key=="818")|{on,fixed}'   # still on: an ask is fixed (only `how` changes)
+# pull from relays: one Confirm-gated fetch, my kind-10002 read relays (else the general set) ∪ where my events were found
+curl -s -X POST $B/notifications/fetch -H "$J" -d '{"policy":"fetch_always"}' | jq -c '{relays, fetched, counts}'
+#+end_src
+
+* Agent tools for asks — live (ran 2026-09-24: 14/14 over MCP)
+
+#+begin_src bash
+PORT=3131 scripts/verify/vocab-request-seed.sh > /tmp/seed.env; source /tmp/seed.env; export ROOT S1 USEC
+DATA_DIR=/tmp/verify-vocab-data PORT=3131 scripts/verify/agent-asks.sh   # stages an open 818 → tools/list has the five ask tools and no merge_ask → list_asks (compact act row) → get_ask_diff (text hunks with {{ref:, index replaced/added)
+                                                                          # → review_ask → <data_dir>/reviews/<818>.json, GET /merge-requests/:id/review, the diff carries `review`, no kind-7 by us → prepare_merge (unsigned draft, 2 sections + index) → the 818 stays open → fetch_asks
+#+end_src
+
+* Agent tools for asks (plan Phase 5c step 6, branch =feat/notifications=)
+
+Five tools, one catalog (=src/tools.rs=), reachable over MCP and in-app:
+=list_asks= (the 🔔 list, compact rows), =get_ask_diff= (the review screen's
+diff as =- = / =+ = hunks), =review_ask= (findings + recommendation → a LOCAL
+record in =<data_dir>/reviews/<818 id>.json=, never an event), =prepare_merge=
+(the owner's next version as an unsigned draft), =fetch_asks= (Network,
+Confirm-gated). No =merge_ask= / =decline_ask=. Skill:
+=docs/skills/tendrl-requests/SKILL.md= ("work the asks").
+
+#+begin_src bash
+cargo test --lib -- --test-threads=4 tools::tests::asks_are_listed_reviewed_and_never_merged_by_the_agent reviews
+B=localhost:3131; A="Authorization: Bearer $(cat /tmp/verify-vocab-data/mcp-token)"; J='Content-Type: application/json'
+mcp() { curl -s -X POST $B/mcp -H "$J" -H "$A" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" | jq -c '.result.structuredContent // .result'; }
+# after merge-requests.sh (an 818 for the owner; owner logged in):
+mcp list_asks '{}' | jq -c '{acts:[.acts[]|{key, id:(.id|.[0:8]), summary, status}], mine:(.mine|length), done:(.done|length), counts}'
+MR=$(mcp list_asks '{}' | jq -r '.acts[]|select(.key=="818")|.id' | head -1)
+mcp get_ask_diff "{\"id\":\"$MR\"}" | jq -c '{role, status, moved_on:.base.moved_on, sections:[.sections[]|{title, hunks:(.hunks|length), tags_added}], index:{added:(.index.added|length), replaced:(.index.replaced|length)}, definitions:(.definitions|length)}'
+mcp get_ask_diff "{\"id\":\"$MR\"}" | jq -r '.sections[0].hunks[0]'          # the unified hunk: "- …" / "+ … {{ref:…}} …"
+mcp review_ask "{\"id\":\"$MR\",\"findings\":[\"2 sections touched\",\"index gains a → Glossary at slot 3\"],\"recommendation\":\"merge\"}" | jq -c '.review'
+curl -s $B/api/v1/merge-requests/$MR/review | jq -c '{recommendation, findings:(.findings|length), by}'      # the record the review screen shows
+curl -s $B/api/v1/merge-requests/$MR/diff | jq -c '.review.recommendation'                                 # folded into the diff too
+mcp prepare_merge "{\"id\":\"$MR\"}" | jq -c '{draft_id, sections, index, signed}'                            # owner only (403 otherwise); nothing signed
+mcp fetch_asks '{}' | jq -c '{relays, fetched, counts}'                                                    # Confirm-gated: approve it in the app (or it returns the local list)
+#+end_src
+
+* Kasten bundle delivery (answer a request whose output is kasten)
+
+One insertion for the whole kasten: the root 30040, anchored to the
+publication, carries the request pointer; the notes hang under it.
+
+#+begin_src sh
+# preview (nothing signed), then deliver as the assistant and close the record
+scripts/verify/deliver-kasten-bundle.py docs/promiscuity-kasten/build/events.jsonl \
+  --root 30040:dc4cd086cd7ce5b1832adf4fdd1211289880d2c7e295bcb0e684c01acee77c06:anarchistic-knowledge-the-art-of-thinking-without-permission \
+  --request 30041:dc4cd086cd7ce5b1832adf4fdd1211289880d2c7e295bcb0e684c01acee77c06:9RX0HL2LWi0O_mUegBphW \
+  --preview
+scripts/verify/deliver-kasten-bundle.py docs/promiscuity-kasten/build/events.jsonl \
+  --root 30040:…:anarchistic-knowledge-the-art-of-thinking-without-permission \
+  --request 30041:…:9RX0HL2LWi0O_mUegBphW --record rq_cg9BpRWf6j
+# what the reader sees: one card, role "bundle", with its children
+curl -s -X POST localhost:3030/api/v1/insertions/load -H 'content-type: application/json' \
+  -d '{"root":"30040:…:anarchistic-knowledge-the-art-of-thinking-without-permission","policy":"local_only"}' \
+  | python3 -c 'import sys,json; [print(i["role"], i["coordinate"], len(i.get("children",[]))) for i in json.load(sys.stdin)["insertions"]]'
+#+end_src
+
+Re-pinning: to have a rebuilt kasten supersede notes already stored under
+the assistant key, set the note's d-tag in =kasten-ids.json= to the
+stored coordinate's d-tag before building (same coordinate, newer event).
 * Paid providers — signup probe (branch =feat/paid-providers=)
 
 Exercises the live account / balance / funding surface of ppq.ai and the
@@ -2665,6 +3281,38 @@ curl -s -XPOST localhost:3131/api/v1/broadcast/send -H 'content-type: applicatio
 node scripts/verify/broadcast-modal.mjs --port 3131  # 11 checks
 #+end_src
 
+* Broadcast: nothing pre-ticked, delete mode, bulk confirm, stop
+Isolated engine on :3131, local mode, publish set = theforest ONLY (the
+check script ticks only that relay; a restart can re-seed the publish set —
+re-check =/relays= before running). A throwaway user key; theforest refuses
+it, so every send is "rejected" — that still proves the socket opened.
+#+begin_src sh
+B=localhost:3131/api/v1; J='Content-Type: application/json'
+curl -s -XPOST $B/network/mode -H "$J" -d '{"mode":"local"}'
+USEC=$(nak key generate); UPK=$(nak key public $USEC); OSEC=$(nak key generate)
+curl -s -XPOST $B/identity/login -H "$J" -d "{\"ncryptsec\":\"$(nak key encrypt $USEC pw < /dev/null)\"}"
+curl -s -XPOST $B/identity/unlock -H "$J" -d '{"password":"pw"}'
+# fixture: own 30040 + 230 sections (> 50 → bulk; batched kind-5s) + one foreign highlight
+ev(){ nak event "$@" < /dev/null; }; : > fx.jsonl; args=()
+for i in $(seq 1 230); do ev --sec $USEC -k 30041 -d s$i -t title=S$i -t m=text/markdown -c "section $i" >> fx.jsonl; args+=(-t a="30041:$UPK:s$i"); done
+ev --sec $USEC -k 30040 -d kb -t title="Test KB" "${args[@]}" >> fx.jsonl
+ev --sec $OSEC -k 9802 -t a="30041:$UPK:s1" -c section >> fx.jsonl
+curl -s -XPOST $B/ingest -H 'content-type: application/x-ndjson' --data-binary @fx.jsonl
+# publish set → theforest only
+curl -s -XPOST $B/config/update -H "$J" -d '{"add_relay":{"set":"publish","url":"wss://theforest.nostr1.com"}}'
+curl -s $B/relays | jq -c '{publish:.publish.urls, broadcast:.broadcast.urls}'   # remove anything else
+# API: foreign refused, batching — tags per kind-5 = the strictest relay's NIP-11 max_event_tags /
+#   max_message_length, else 100 (theforest reports 262200 bytes → 1635 tags → 231 targets in 2 kind-5s);
+#   the result's max_tags + limit_note say which
+MINE=$(curl -s "$B/broadcast/plan?coord=30040:$UPK:kb" | jq -c "[.rows[]|select(.pubkey==\"$UPK\")|.id]")
+# (bulk: this blocks on the confirm — approve via fetch-confirm, see "Driving the Confirm-mode intent flow")
+curl -s -XPOST $B/broadcast/delete -H "$J" -d "{\"ids\":$MINE,\"relays\":[\"wss://theforest.nostr1.com\"]}"
+curl -s -XPOST $B/network/publish-cancel -H "$J" -d '{"operation_id":"op-…"}'   # {"cancelled":true|false}
+curl -s -XPOST $B/config/update -H "$J" -d '{"add_relay":{"set":"bulk","url":"wss://theforest.nostr1.com"}}'   # bulk-trust: >50 to it no longer asks (remove_relay undoes)
+# GUI (chromium --headless=new --remote-debugging-port=9333 --user-data-dir=<prof> about:blank)
+node scripts/verify/broadcast-bulk.mjs --port 3131 --search k:30040   # 30 checks
+#+end_src
+
 * Feed kinds + long-form reader (feat/longform-tools-kinds)
 Isolated engine on :3131 against theforest only, auto mode, a synced general feed:
 #+begin_src sh
@@ -2675,3 +3323,36 @@ curl -s -X PUT localhost:3131/api/v1/feed/kinds -H 'content-type: application/js
 chromium --headless=new --remote-debugging-port=9333 --user-data-dir=/tmp/fk-chrome about:blank &
 node scripts/verify/feed-kinds.mjs --port 3131 --out /tmp/feed-kinds-shots   # kind bar, toggles, wiki → reader tools sheet
 #+end_src
+
+* EPUB import (branch =feat/epub-import=)
+
+Decision: =docs/zettel/decision-epub-import-adoc-anchors.org=; plan + what
+was built: =docs/epub-import-plan.org=.
+
+#+begin_src bash
+cargo test --lib epub_import             # structure, converter, anchors (+ Asciidoctor round-trip when installed)
+EPUB_ADOC_DUMP=1 cargo test --lib epub_import::adoc -- --nocapture   # print the sample book's AsciiDoc
+pnpm -C web test                         # layers: fn/xref/anchor/sup/sub/role classes, table spans
+
+# isolated engine (never :3030); SPA embeds at compile time
+pnpm -C web build && touch src/static_assets.rs && cargo build
+./target/debug/tendrl-engine --data-dir /tmp/tendrl-epub --port 3131 &
+curl -s -X POST localhost:3131/api/v1/network/mode -H 'content-type: application/json' -d '{"mode":"local"}'
+# throwaway key (keyring entries are namespaced per data dir — the real identity is untouched)
+NSEC=$(nak key generate </dev/null); NC=$(nak key encrypt "$NSEC" testpass </dev/null)
+curl -s -X POST localhost:3131/api/v1/identity/login  -H 'content-type: application/json' -d "{\"ncryptsec\":\"$NC\"}"
+curl -s -X POST localhost:3131/api/v1/identity/unlock -H 'content-type: application/json' -d '{"password":"testpass"}'
+
+# the endpoint alone (any DRM-free EPUB; Standard Ebooks are good fixtures)
+curl -s -F file=@book.epub --form-string split=auto localhost:3131/api/v1/import/publication \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["title"], len(d["sections"]), d["report"])'
+
+# UI: research rail → KB tab → choose an .epub → "Open as publication" → composer → Sign
+#     → feed row shows "local" → reader: footnote ¹ popover, <<xref>> jumps, Tools ▸ syntax ▸ rendered
+curl -s localhost:3131/api/v1/network/status | grep -o '"total_events_fetched":[0-9]*'   # stays 0 in Local
+#+end_src
+
+Android: the WebView's file chooser (wry =onShowFileChooser=) opens from the
+same KB upload; the =accept= list carries =application/epub+zip= so the
+picker matches EPUBs by type. Build + install per "Android build" above
+(=install -r=, never uninstall).

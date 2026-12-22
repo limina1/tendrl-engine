@@ -36,17 +36,48 @@
 
 	let {
 		getContent,
-		onposted = undefined
+		onposted = undefined,
+		root = undefined
 	}: {
 		/** Resolve a section address to its raw source content (and optionally
 		 *  the exact event id the host rendered, as the offset pin — omit and
 		 *  the engine pins its local latest). */
 		getContent: (addr: string) => { content: string; eventId?: string } | null;
 		onposted?: () => void;
+		/** The containing publication coordinate — annotate mode's requests
+		 *  root there. Absent (a standalone note) = the section is its own root. */
+		root?: string | undefined;
 	} = $props();
+
 
 	const app = getAppState();
 	const canSign = $derived(identityCanSign(app.identityStatus));
+
+	// Annotate mode reuses this capture surface: the same selection resolves
+	// to the same section slice, but the card offers "ask" (open the request
+	// window with the excerpt as context) instead of a highlight. Highlight
+	// mode wins when both are on; annotate mode needs no identity.
+	const askMode = $derived(app.annotateMode && !app.highlightMode);
+	function ask() {
+		if (!pending) return;
+		const excerpt = text.trim() || pending.text;
+		// The section's rendered title, for the window's header.
+		const sel = `[data-section-addr="${pending.addr.replace(/"/g, '\\"')}"]`;
+		// `.section-title__text` only — the heading row also holds the pool
+		// pills and the menu button, which are not part of the title.
+		const parentTitle =
+			document.querySelector(`${sel} .section-title__text`)?.textContent?.trim() || null;
+		app.annotationRequest = {
+			root: root ?? pending.addr,
+			parent: pending.addr,
+			parentTitle,
+			parentEventId: pending.eventId,
+			context: excerpt,
+			content: pending.content
+		};
+		window.getSelection()?.removeAllRanges();
+		dismiss();
+	}
 	const mobile = $derived(shell.mode === 'mobile');
 
 	type Pending = {
@@ -244,7 +275,8 @@
 	}
 
 	function wantsCapture(): boolean {
-		if (!app.highlightMode || !canSign || posting) return false;
+		const highlighting = app.highlightMode && canSign;
+		if ((!highlighting && !app.annotateMode) || posting) return false;
 		// A capture the user has engaged with holds; an untouched one is
 		// replaced by further selection (mobile handle-dragging) — unless
 		// we're out collecting context for it.
@@ -337,9 +369,9 @@
 		}
 	}
 
-	// Leaving highlight mode drops any half-finished capture.
+	// Leaving both modes drops any half-finished capture.
 	$effect(() => {
-		if (!app.highlightMode) dismiss();
+		if (!app.highlightMode && !app.annotateMode) dismiss();
 	});
 </script>
 
@@ -355,7 +387,7 @@
 		class="hc-popover"
 		class:hc-popover--mobile={mobile}
 		role="dialog"
-		aria-label="Publish highlight"
+		aria-label={askMode ? 'Annotate this passage' : 'Publish highlight'}
 		onfocusin={() => {
 			// Engaging the card drops the browser's selection so the live
 			// preview of the chosen style shows on the passage itself.
@@ -369,8 +401,17 @@
 			bind:value={text}
 			disabled={posting}
 			style={highlighterChoice.current ? markSampleStyle(highlighterChoice.current) : ''}
-			aria-label="Highlighted text (editable)"
+			aria-label={askMode ? 'Selected passage (editable)' : 'Highlighted text (editable)'}
 		></textarea>
+		{#if askMode}
+			<div class="hc-note">annotate mode — this passage becomes the request's context (vocabulary: its words are pre-highlighted)</div>
+			<div class="hc-foot">
+				<span class="hc-hint">{text.trim().length} chars</span>
+				<span class="hc-spacer"></span>
+				<button class="hc-btn" onclick={dismiss}>Cancel</button>
+				<button class="hc-btn hc-btn--post" onclick={ask} disabled={text.trim().length < 3}>annotate →</button>
+			</div>
+		{:else}
 		{#if edited}
 			<div class="hc-note">edited — will publish without a position pin</div>
 		{/if}
@@ -421,6 +462,7 @@
 				{posting ? 'Publishing…' : 'Highlight'}
 			</button>
 		</div>
+		{/if}
 	</div>
 {/if}
 

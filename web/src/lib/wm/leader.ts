@@ -36,9 +36,15 @@ export type LeaderContext = {
 	openSettings: () => void;
 	openProfileEdit: () => void;
 	openCompose: () => void;
+	/** Open the annotations table for the focused reader (Track B arms it). */
+	openAnnotationsTable: () => void;
+	/** Open the notifications list (the 🔔 pill's buffer). */
+	openNotifications: () => void;
 	/** Focus the chat: expands the chat rail into a window on desktop,
 	 *  switches to the chat panel on mobile. */
 	openChat: () => void;
+	/** The focused reader's highlights drawer, keyboard in it (toggle). */
+	toggleHighlights: () => void;
 };
 
 export function buildLeaderRoot(ctx: LeaderContext): SubPrefix {
@@ -65,7 +71,10 @@ export function buildLeaderRoot(ctx: LeaderContext): SubPrefix {
 							a: { type: 'leaf', desc: 'assistant chat', commandId: 'tendrl-open-chat', category: 'Buffer', kind: 'client', run: () => ctx.openChat() },
 							// Same commandId as SPC s s — the two chords are aliases;
 							// desc/category match so listLeaderBindings merges the rows.
-							s: { type: 'leaf', desc: 'open settings', commandId: 'tendrl-open-settings', category: 'Configuration', kind: 'client', run: () => ctx.openSettings() }
+							s: { type: 'leaf', desc: 'open settings', commandId: 'tendrl-open-settings', category: 'Configuration', kind: 'client', run: () => ctx.openSettings() },
+							// 't' = table: 'a' is the assistant chat (SPC c alias, shipped v0.15.1).
+							t: { type: 'leaf', desc: 'annotations table', commandId: 'tendrl-annotations-table', category: 'View', kind: 'client', run: () => ctx.openAnnotationsTable() },
+							n: { type: 'leaf', desc: 'notifications', commandId: 'tendrl-notifications', category: 'View', kind: 'client', run: () => ctx.openNotifications() }
 						}
 					}
 				}
@@ -113,7 +122,8 @@ export function buildLeaderRoot(ctx: LeaderContext): SubPrefix {
 				type: 'prefix',
 				desc: 'toggle',
 				children: {
-					n: { type: 'leaf', desc: 'network mode', commandId: 'tendrl-toggle-network-mode', category: 'Configuration', kind: 'engine', run: () => ctx.toggleNetworkMode() }
+					n: { type: 'leaf', desc: 'network mode', commandId: 'tendrl-toggle-network-mode', category: 'Configuration', kind: 'engine', run: () => ctx.toggleNetworkMode() },
+					h: { type: 'leaf', desc: 'highlights drawer', commandId: 'tendrl-highlights-drawer', category: 'View', kind: 'client', run: () => ctx.toggleHighlights() }
 				}
 			},
 			s: {
@@ -265,7 +275,10 @@ function buildNoopRoot(): SubPrefix {
 		openSettings: noop,
 		openProfileEdit: noop,
 		openCompose: noop,
-		openChat: noop
+		openAnnotationsTable: noop,
+		openNotifications: noop,
+		openChat: noop,
+		toggleHighlights: noop
 	});
 }
 

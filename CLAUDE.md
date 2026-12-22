@@ -112,6 +112,32 @@ Engine-level `NetworkMode` toggle and a ring buffer of recent relay fetch activi
   `BroadcastModal` (all/none + kind / author / provenance filters) opened
   from the event menu (`b`), the reader's tools sheet and the feed's
   "broadcast" pill; the modeline pill cycles auto → confirm → local.
+  The picker opens with **nothing ticked** (events and relays) and a big
+  `N events → M relays` summary; its **delete** mode signs NIP-09 kind-5s
+  for the ticked own events (`POST /broadcast/delete`, grouped by kind,
+  `e` + `a` tags) and sends them the same way. Batch size = the strictest
+  picked relay's NIP-11 `max_event_tags` / `max_message_length`, 100 tags
+  where a relay reports none (`deletion_tag_limit`, read under the send's
+  permit); the plan rides the intent (`PublishManifest.deletion`) so the
+  confirm asks "send K deletion events to request deletions for N events
+  on M relays?" and notes where the limit came from. The
+  event menu's **Delete…** (`a d`, own events) opens the picker in delete
+  mode rooted at that event (`BroadcastModalState.mode`) — there is no
+  one-click delete.
+- **Bulk confirm**: any publish of more than `network::BULK_CONFIRM_EVENTS`
+  (50) events asks first, in every mode — the picker's sends included
+  (`PublishIntent.bulk`; PublishConfirmModal asks "are you sure…", Enter
+  doesn't confirm; the answer can only narrow a picker's relays).
+  Its second button, "Yes + don't ask again for these relays", adds them
+  to the `bulk` relay set (`relays.json`, a sixth per-relay flag on the
+  relays screen): a bulk send whose relays are all bulk-trusted skips the
+  question (`NetworkActivity::asks_bulk`, mirrored from the relay config
+  on every relay mutation). The picker still pre-ticks nothing.
+- **Stop**: `POST /api/v1/network/publish-cancel {operation_id}` trips the
+  op's `CancellationToken`; `publish_and_verify` drops every relay's sends
+  and reports the rest "stopped by you". The progress toast has a stop
+  button; the picker mints its own id (`client_op` → `op-client-<id>`) and
+  shows one too, since it covers the toast stack.
 
 **Session relay overrides** (`SessionRelays`, in memory — the session is the
 engine process, i.e. one app launch on Android): a confirm decision is folded
@@ -260,6 +286,11 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   markup-native link/image/path (`scheme:`, `://`, `foo.png`, …) is skipped
   (`is_markup_link_target`) so it never overrides Markdown/Org/AsciiDoc's own
   links. Returns typed `NostrdownRef`s with byte offsets + NIP-54 slug normalization.
+  NIP-27 `nostr:npub1…` / `nostr:nprofile1…` read as mentions too, by the
+  content's kind (`RefSyntax::for_kind`, the resolve item's `kind`, else
+  `coord`'s): 1 / 1111 → NIP-27 only (a `{{…}}` stays text), every other
+  kind → nostrdown + NIP-27. Web: `EventContent.svelte` resolves a whole
+  event body (comments, annotations, notes) and pulls unnamed profiles.
   Resolution is engine-side (`PublicationEngine::resolve_refs` →
   `POST /api/v1/nostrdown/resolve`): `ref:`→**sibling-only** by title-slug (d-tags
   are opaque nanoids, so the human slug matches the `T` tag/normalized title;

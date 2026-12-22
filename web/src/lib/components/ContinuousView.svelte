@@ -7,6 +7,8 @@
 	import CommentThread from './CommentThread.svelte';
 	import PoolStateBadges from './PoolStateBadges.svelte';
 	import RichContent from './RichContent.svelte';
+	import NotesStrip from './NotesStrip.svelte';
+	import EventLinks from './EventLinks.svelte';
 	import NarrationStrip from './NarrationStrip.svelte';
 	import { threadContainsId, type ThreadNode } from '$lib/discussions/thread';
 	import { type Highlight, type HighlightSpan } from '$lib/discussions/highlights';
@@ -28,9 +30,18 @@
 		focusedHighlightId = null,
 		threadsFor = null,
 		focusedCommentId = null,
+		insertionsFor = null,
+		rootInsertions = null,
+		onopeninsertion = undefined,
+		oninsertionpromoted = undefined,
+		requestsFor = null,
+		rootRequests = null,
+		onrequestschanged = undefined,
 		publicationAtag = undefined,
 		siblings = undefined,
 		resolution = undefined,
+		hotAddr = null,
+		onannotate = undefined,
 		layerPick = undefined,
 		forceSource = false,
 		expanded = $bindable<Record<string, boolean>>({}),
@@ -51,6 +62,19 @@
 		/** Lookup: section addr → thread tree. Pass null to suppress. */
 		threadsFor?: ((addr: { kind: number; pubkey: string; d_tag: string }) => ThreadNode[]) | null;
 		focusedCommentId?: string | null;
+		/** Lookup: section addr → loaded NKBIP-01 insertions anchored to it
+		 *  (rendered as margin cards under the section). Null = none loaded. */
+		insertionsFor?: ((addr: { kind: number; pubkey: string; d_tag: string }) => api.LoadedInsertion[]) | null;
+		/** Insertions anchored to the index itself: front matter / appendix. */
+		rootInsertions?: { before: api.LoadedInsertion[]; after: api.LoadedInsertion[] } | null;
+		onopeninsertion?: ((ins: api.LoadedInsertion) => void) | undefined;
+		oninsertionpromoted?: ((resp: api.PromotionResponse) => void) | undefined;
+		/** Lookup: section addr → annotation requests asked on it (the question
+		 *  sitting where the answer lands). Null = none. */
+		requestsFor?: ((addr: { kind: number; pubkey: string; d_tag: string }) => api.AnnotationRequest[]) | null;
+		/** Requests on the publication itself — shown at the top. */
+		rootRequests?: api.AnnotationRequest[] | null;
+		onrequestschanged?: (() => void) | undefined;
 		/** Containing publication coordinate ("30040:pubkey:dtag") — context for
 		 *  resolving nostrdown `{{ref:…}}` sibling references. */
 		publicationAtag?: string | undefined;
@@ -60,6 +84,12 @@
 		siblings?: { title?: string; d_tag: string }[] | undefined;
 		/** The reader's resolution-progress tracker (threaded, not context). */
 		resolution?: ResolutionTracker;
+		/** The annotations table's hovered card anchor — the matching section
+		 *  lights up (`.anchor-hot`) with a "N cards →" tip. */
+		hotAddr?: { root: string; addr: string; count: number } | null;
+		/** The section title's "n annotate" — the same door as the section
+		 *  menu's `n` (the annotate window on this section). */
+		onannotate?: ((section: LazySection) => void) | undefined;
 		/** Open the recordings drawer (the per-section player strip's button). */
 		onopenrecordings?: (() => void) | undefined;
 		/** Rendering layer the reader picked for this buffer (undefined = let the
@@ -80,6 +110,8 @@
 	function addrKey(addr: { kind: number; pubkey: string; d_tag: string }): string {
 		return `${addr.kind}:${addr.pubkey}:${addr.d_tag}`;
 	}
+	const isHot = (addr: { kind: number; pubkey: string; d_tag: string } | undefined) =>
+		!!hotAddr && !!addr && addrKey(addr) === hotAddr.addr;
 
 	// Highlight spans per section, resolved engine-side in one batched round
 	// trip (POST /highlights/resolve) for every loaded section that has
@@ -491,6 +523,9 @@
 
 		return () => observer.disconnect();
 	});
+	// Root-anchored items (front matter, appendix, requests on the
+	// publication itself, merge requests) share one strip at the head.
+	const rootItems = $derived([...(rootInsertions?.before ?? []), ...(rootInsertions?.after ?? [])]);
 </script>
 
 <!-- `readingVars()` puts the reader's typography prefs (face, size, measure,
@@ -508,6 +543,11 @@
 	     Expand/collapse-all moved to the reader's depth toolbar row. -->
 
 	<div class="cv-column">
+	{#if (rootRequests?.length ?? 0) > 0 || rootItems.length > 0}
+		<div class="cv-root-notes" data-root-notes>
+			<NotesStrip caption="⌂ whole publication" requests={rootRequests ?? []} insertions={rootItems} {onopeninsertion} {onrequestschanged} {oninsertionpromoted} />
+		</div>
+	{/if}
 	{#each visibleRows as row, ri (`${row.index}:${row.section.addr?.pubkey ?? ''}:${row.section.addr?.d_tag ?? ''}`)}
 		{@const section = row.section}
 		{@const i = row.index}
@@ -548,12 +588,20 @@
 				{/if}
 			</div>
 		{:else}
+			{@const asks = requestsFor && section.addr ? requestsFor(section.addr) : []}
+			{@const attached = insertionsFor && section.addr ? insertionsFor(section.addr) : []}
+			{@const hot = isHot(section.addr)}
 			<div
-				class="continuous-section"
+				class="continuous-section section"
+				class:anchor-hot={hot}
 				style="--depth:{section.depth ?? 0}"
 				data-section-index={i}
 				data-section-addr={section.addr ? `${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}` : undefined}
 			>
+				{#if hot}
+					<span class="anchor-tip">{hotAddr?.count ?? 0} {hotAddr?.count === 1 ? 'card' : 'cards'} →</span>
+				{/if}
+				<div class="section__main">
 				{#if !isCompanion(section) && (section.title || onviewjson)}
 					<h3 class="section-title">
 						<span class="section-title__text">{section.title ?? ''}</span>
@@ -566,6 +614,13 @@
 							relays={section.relays}
 							orientation="horizontal"
 						/>
+						{#if onannotate}
+							<button
+								class="section-annotate"
+								onclick={() => onannotate?.(section)}
+								title="Annotate this section (n) — a request to your agent, or a definition by hand"
+							><b>n</b> annotate</button>
+						{/if}
 						{#if onviewjson}
 							<button
 								class="section-menu"
@@ -601,14 +656,23 @@
 							{resolution}
 							{focusedHighlightId}
 							onopenlocal={openLocalSection}
+							anchors={section.anchors}
 						/>
 					{/if}
+					<EventLinks links={section.links ?? []} />
 				{:else if section.status === 'loading'}
 					<div class="skeleton"></div>
 				{:else if section.status === 'error'}
 					<p class="section-error">{section.error ?? 'Failed to load'}</p>
 				{:else}
 					<div class="skeleton pending"></div>
+				{/if}
+				</div>
+				<!-- The section's notes: a strip of stubs under the text
+				     (requests first, then the attached cards); a stub opens
+				     its full card under the strip. -->
+				{#if asks.length > 0 || attached.length > 0}
+					<NotesStrip requests={asks} insertions={attached} {onopeninsertion} {onrequestschanged} {oninsertionpromoted} />
 				{/if}
 				{#if threadsFor && section.addr}
 					{@const t = threadsFor(section.addr)}
@@ -674,11 +738,34 @@
 	}
 
 	.continuous-section {
+		position: relative;
 		padding: 8px 0 14px;
 		padding-left: calc(var(--depth, 0) * 18px);
 		/* Room above a section jumped to via the TOC / a nostrdown ref, so its
 		   heading doesn't land flush against the toolbar. */
 		scroll-margin-top: 12px;
+	}
+	/* Lit from the annotations table: a hovered card's anchor section. The
+	   rail is the "local / not synced" hue the cards wear; the tip sits in
+	   the top-right corner in mono caps. */
+	.section.anchor-hot {
+		box-shadow: -3px 0 0 0 var(--id-local);
+		padding-left: calc(var(--depth, 0) * 18px + 10px);
+	}
+	.section .anchor-tip {
+		position: absolute;
+		left: 0;
+		top: -14px;
+		padding: 0 4px;
+		background: var(--bg);
+		font-family: var(--font-mono);
+		font-size: var(--t-3xs);
+		font-weight: 600;
+		line-height: 1.2;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--id-local);
+		pointer-events: none;
 	}
 
 	/* Inline nested-publication node — a collapsible folder. The caret
@@ -765,6 +852,27 @@
 		flex-wrap: wrap;
 	}
 	.section-title__text { flex: 1; min-width: 0; }
+	/* "n annotate" — the section's annotate door, quiet until the section
+	   is hovered; the letter wears the theme's green like the window's
+	   own title. */
+	.section-annotate {
+		margin-left: auto;
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		line-height: 1.4;
+		padding: 1px 6px;
+		border-radius: var(--r-sm);
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--base5);
+		cursor: pointer;
+	}
+	.section-annotate b { color: var(--green); font-weight: 700; }
+	.section:hover .section-annotate,
+	.section-annotate:focus-visible { border-color: var(--panel-border); color: var(--base6); }
+	.section-annotate:hover { border-color: var(--green); color: var(--fg); }
+	.section-annotate + .section-menu { margin-left: 0; }
+	.cv-root-notes { margin: 0 0 10px; }
 	/* Pill-shaped "menu" chip — matches the feed and outline rows so the
 	   affordance reads the same across the reader. */
 	.section-menu {

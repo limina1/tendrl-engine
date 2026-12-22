@@ -23,6 +23,8 @@ import {
 	maskNostrdown,
 	push,
 	scanBareUrls,
+	IMAGE_EXT,
+	LINKABLE,
 	splitLines,
 	type Line
 } from './lines';
@@ -146,6 +148,14 @@ function scanLinks(line: string, base: number, mask: Mask, out: StyleSpan[]): vo
 		push(out, base + open, base + end, 'link');
 		push(out, base + open, base + open + 2, 'mark');
 		const sep = inner.indexOf('][');
+		// The target opens as a link when it is a web / mail address; one
+		// with no description and an image path is an inline image (Org's
+		// own convention).
+		const target = sep >= 0 ? inner.slice(0, sep) : inner;
+		if (LINKABLE.test(target)) {
+			push(out, base + open + 2, base + open + 2 + target.length, 'href');
+			if (sep < 0 && IMAGE_EXT.test(target)) push(out, base + open, base + end, 'image');
+		}
 		if (sep >= 0) {
 			push(out, base + open + 2, base + open + 2 + sep, 'url');
 			push(out, base + open + 2 + sep, base + open + 2 + sep + 2, 'mark');

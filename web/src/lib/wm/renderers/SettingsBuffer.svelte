@@ -20,6 +20,61 @@
 	import { trigger as triggerTip, completeTip } from '$lib/wm/discovery.svelte';
 	import { discovery, rearmDiscovery, rearmFeatureTours, setWalkthroughEnabled } from '$lib/wm/discovery.svelte';
 	import * as api from '$lib/api';
+	import { mediaPrefs } from '$lib/media-prefs.svelte';
+	import { notifications as notifStore } from '$lib/notifications.svelte';
+	// Settings › Notifications: the engine's rule rows; a change PUTs at once
+	// (debounced) and the 🔔 store re-reads the list.
+	let notifRules = $state<api.NotificationRule[]>([]);
+	let notifErr = $state<string | null>(null);
+	let notifTimer: ReturnType<typeof setTimeout> | null = null;
+	let notifPending: Record<string, { on: boolean; how: 'count' | 'list' }> = {};
+	$effect(() => {
+		void (async () => {
+			try {
+				notifRules = await notifStore.reloadPrefs();
+				notifErr = null;
+			} catch (e) {
+				notifErr = e instanceof Error ? e.message : String(e);
+			}
+		})();
+	});
+	function setNotif(key: string, entry: { on: boolean; how: 'count' | 'list' }) {
+		notifRules = notifRules.map((r) => (r.key === key ? { ...r, ...entry } : r));
+		notifPending[key] = entry;
+		if (notifTimer) clearTimeout(notifTimer);
+		notifTimer = setTimeout(() => {
+			notifTimer = null;
+			const batch = notifPending;
+			notifPending = {};
+			void notifStore.savePrefs(batch).then(
+				(rules) => {
+					notifRules = rules;
+				},
+				(e) => app.pushToast(`notifications: ${e instanceof Error ? e.message : String(e)}`, 'error')
+			);
+		}, 250);
+	}
+
+	// --- Media: image hosts (engine media.json), read once.
+	$effect(() => {
+		untrack(() => mediaPrefs.ensureLoaded());
+	});
+	async function updateMediaHosts(change: { add?: string[]; remove?: string[] }) {
+		try {
+			await mediaPrefs.update(change);
+		} catch (e) {
+			app.pushToast(api.errorMessage(e, "Couldn't update the image hosts"), 'error');
+		}
+	}
+	async function addMediaHost() {
+		const v = await promptText({
+			title: 'Image host',
+			placeholder: 'nostr.build',
+			hint: 'A host (or any URL on it). Its subdomains are included.',
+			confirmLabel: 'Add'
+		});
+		if (v) await updateMediaHosts({ add: [v] });
+	}
 
 	// --- Narration: the Blossom server set (upload target first, mirrors
 	// after) — <data_dir>/blossom.json, engine-owned; the user's kind 10063
@@ -269,6 +324,26 @@
 		}
 	}
 
+	// MCP: the same catalog over /mcp for an external harness. Loaded with
+	// the AI settings; the copy button hands over the `claude mcp add` line.
+	let mcpInfo = $state<api.McpInfo | null>(null);
+	async function loadMcpInfo() {
+		try {
+			mcpInfo = await api.getMcpInfo();
+		} catch {
+			mcpInfo = null; // [mcp] enabled = false, or an older engine
+		}
+	}
+	async function copyMcpAdd() {
+		if (!mcpInfo) return;
+		try {
+			await navigator.clipboard.writeText(mcpInfo.claude_mcp_add);
+			app.pushToast('Copied the claude mcp add command', 'success');
+		} catch {
+			app.pushToast('Clipboard unavailable — the command is shown below', 'error', 4000);
+		}
+	}
+
 	function toggleAiTool(name: string, enabled: boolean) {
 		if (!aiSettings) return;
 		const names = aiSettings.tools
@@ -320,6 +395,7 @@
 			app.refreshIdentity();
 			captureSavedBaseline();
 			loadAiSettings();
+			void loadMcpInfo();
 			loadAiPrompt();
 			// Fresh embedding status so the Embeddings section reflects live health
 			// + index counts, not the last 30s-poll tick.
@@ -556,6 +632,21 @@
 		return `${value >= 100 || i === 0 ? Math.round(value) : value.toFixed(1)} ${units[i]}`;
 	}
 
+	// Two-step armed delete for the embedding index / model (no browser
+	// confirm — feat-ui-patterns): first click arms, second runs, 4s disarms.
+	let embedDeleteArmed = $state<'index' | 'model' | null>(null);
+	let embedDeleteTimer: ReturnType<typeof setTimeout> | null = null;
+	function armEmbedDelete(what: 'index' | 'model') {
+		if (embedDeleteTimer) clearTimeout(embedDeleteTimer);
+		if (embedDeleteArmed !== what) {
+			embedDeleteArmed = what;
+			embedDeleteTimer = setTimeout(() => (embedDeleteArmed = null), 4000);
+			return;
+		}
+		embedDeleteArmed = null;
+		app.handleDeleteEmbedding(what);
+	}
+
 	function formatDay(ts: number | undefined): string {
 		if (!ts) return '—';
 		return new Date(ts * 1000).toLocaleDateString();
@@ -777,6 +868,7 @@
 			behind <code>Aa</code> in the reader's toolbar, where you can judge them
 			against the text. Saved on this device.
 		</p>
+
 
 		<div class="settings-row">
 			<span
@@ -1442,6 +1534,67 @@
 		</div>
 	</details>
 
+	<details class="settings-group" open data-tour="settings-notifications">
+		<summary class="settings-group-title">Notifications</summary>
+		<div class="settings-group-body">
+		<p class="settings-hint">
+			What tendrl tells you about — a checkable list of the events it has a
+			verb for. What you check is what the 🔔 pill counts on desktop and what
+			the ☰ drawer's status row shows on the phone. Never a push: the number
+			waits until you open the list.
+		</p>
+		{#if notifRules.length === 0}
+			<p class="settings-hint">{notifErr ?? 'loading the rules…'}</p>
+		{:else}
+			<div class="notif-table" role="table" aria-label="Notification kinds">
+				<div class="notif-row notif-row--head" role="row">
+					<span></span><span>kind</span><span>addressed to you when…</span><span>verb</span><span></span>
+				</div>
+				{#each notifRules.filter((r) => r.fixed) as r (r.key)}
+					<div class="notif-row notif-row--fixed" role="row">
+						<input type="checkbox" checked disabled aria-label={`${r.label} (always on)`} />
+						<span class="notif-kind">{r.kind}</span>
+						<span class="notif-rule">{r.label}</span>
+						<span class="notif-how">{r.verb.kind === 'act' ? r.verb.label : 'read'}</span>
+						<span class="notif-def">default</span>
+					</div>
+				{/each}
+				<div class="notif-sep" aria-hidden="true"></div>
+				{#each notifRules.filter((r) => !r.fixed) as r (r.key)}
+					<div class="notif-row" role="row">
+						<input
+							type="checkbox"
+							id={`notif-${r.key}`}
+							checked={r.on}
+							onchange={(e) => setNotif(r.key, { on: (e.currentTarget as HTMLInputElement).checked, how: r.how })}
+							aria-label={r.label}
+						/>
+						<label class="notif-kind" for={`notif-${r.key}`}>{r.kind}</label>
+						<label class="notif-rule" for={`notif-${r.key}`}>{r.label}</label>
+						<span class="notif-how">
+							<select
+								value={r.how}
+								disabled={!r.on}
+								onchange={(e) => setNotif(r.key, { on: r.on, how: (e.currentTarget as HTMLSelectElement).value as 'count' | 'list' })}
+								aria-label={`How “${r.label}” shows`}
+							>
+								<option value="count">count</option>
+								<option value="list">list</option>
+							</select>
+						</span>
+						<span class="notif-def">{r.verb.kind === 'act' ? r.verb.label : 'read'}</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
+		<p class="settings-hint">
+			count = adds to the pill number · list = shows in the list only · the
+			rule per kind is the engine's, the web never builds the filter · saved
+			in <code>notifications.json</code>, never a Nostr event.
+		</p>
+		</div>
+	</details>
+
 	<details class="settings-group">
 		<summary class="settings-group-title">Network</summary>
 		<div class="settings-group-body">
@@ -1622,7 +1775,59 @@
 				Tool changes apply immediately to the next message. <code>publish</code>-category tools
 				are off by default and broadcast signed events when enabled.
 			</p>
+
+			<div class="settings-subtitle">MCP — the same tools for your own agent</div>
+			{#if mcpInfo}
+				<p class="settings-hint">
+					Claude Code, Codex or any MCP harness can call this engine directly, with its own
+					credential. Same catalog, same switches as above; relay fetches and broadcasts
+					still pause for your confirmation here. Serving at <code>{mcpInfo.url}</code>
+					{#if mcpInfo.token_path}
+						(token in <code>{mcpInfo.token_path}</code>)
+					{/if}
+					— {mcpInfo.enabled_tools.length} tools enabled.
+				</p>
+				<div class="settings-row">
+					<code class="mcp-cmd" title={mcpInfo.claude_mcp_add}>{mcpInfo.claude_mcp_add}</code>
+					<button class="settings-action" onclick={copyMcpAdd}>Copy</button>
+				</div>
+			{:else}
+				<p class="settings-hint">
+					MCP is off (<code>[mcp] enabled = false</code>) or this engine predates it.
+				</p>
+			{/if}
 		{/if}
+		</div>
+	</details>
+
+	<!-- Media: hosts images load from on their own — <data_dir>/media.json,
+	     engine-owned. Loading an image contacts its host, so like relays it is
+	     a trust list; any other host's image waits behind show / always. -->
+	<details class="settings-group">
+		<summary class="settings-group-title">Media</summary>
+		<div class="settings-group-body">
+			<div class="settings-subtitle">Load images automatically from</div>
+			{#each mediaPrefs.hosts as host (host)}
+				<div class="settings-row">
+					<span class="settings-label">{host} <span class="ai-tool-cat">and its subdomains</span></span>
+					<button
+						class="settings-action settings-action--danger"
+						onclick={() => updateMediaHosts({ remove: [host] })}
+						title="Stop loading images from {host} automatically">×</button
+					>
+				</div>
+			{:else}
+				<div class="settings-row"><span class="settings-label">{mediaPrefs.loaded ? 'No hosts — every image asks first.' : 'Loading…'}</span></div>
+			{/each}
+			<div class="settings-row">
+				<button class="settings-action" onclick={addMediaHost}>+ add a host</button>
+			</div>
+			<p class="settings-hint">
+				Images in a section (Markdown <code>![…](…)</code>, Org <code>[[…png]]</code>, AsciiDoc
+				<code>image::…[]</code>, or a bare link to an image file) render inline when their host is
+				on this list. Any other image shows <em>show</em> (load it once) and <em>always show from …</em>
+				(add its host here). Loading an image tells its host you are reading this.
+			</p>
 		</div>
 	</details>
 
@@ -1785,6 +1990,42 @@
 				automatically every 60s).<br />
 				<strong>Reindex</strong>: drop and rebuild the whole index — use after
 				changing the embedding model.
+			</p>
+
+			<div class="settings-row">
+				<span class="settings-label">Delete</span>
+				<div class="action-row">
+					<button
+						class="settings-action settings-action--danger"
+						onclick={() => armEmbedDelete('index')}
+						disabled={app.embeddingSyncing || app.embeddingDeleting !== null || (e.indexed_count === 0 && !e.index_bytes)}
+						title="Remove the vector index from disk. Your events are untouched; Sync rebuilds it."
+					>
+						{app.embeddingDeleting === 'index'
+							? 'Deleting…'
+							: embedDeleteArmed === 'index'
+								? 'really delete index?'
+								: `Index${e.index_bytes ? ` (${formatBytes(e.index_bytes)})` : ''}`}
+					</button>
+					<button
+						class="settings-action settings-action--danger"
+						onclick={() => armEmbedDelete('model')}
+						disabled={app.embeddingSyncing || app.embeddingDownloading || app.embeddingDeleting !== null || e.model_ready === false}
+						title="Unload the ONNX model and delete its downloaded files. Download it again to embed or run ~: searches."
+					>
+						{app.embeddingDeleting === 'model'
+							? 'Deleting…'
+							: embedDeleteArmed === 'model'
+								? 'really delete model?'
+								: `Model${e.model_bytes ? ` (${formatBytes(e.model_bytes)})` : ''}`}
+					</button>
+				</div>
+			</div>
+			<p class="settings-hint">
+				<strong>Index</strong>: removes the stored vectors; nothing rebuilds them on
+				its own — Sync (or auto-embed, for newly retrieved events) does.
+				<strong>Model</strong>: frees the downloaded model; semantic search and
+				embedding wait until you download it again.
 			</p>
 		{/if}
 		</div>
@@ -2697,6 +2938,81 @@
 		font-size: var(--t-2xs);
 		color: var(--id-forked);
 		flex-shrink: 0;
+	}
+	.mcp-cmd {
+		flex: 1;
+		min-width: 0;
+		font-family: var(--font-mono);
+		font-size: calc(var(--t-xs) - 2px);
+		color: var(--fg-muted);
+		background: var(--bg-surface);
+		border: 1px solid var(--panel-border);
+		border-radius: var(--r-sm);
+		padding: 4px 8px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	/* Settings › Notifications */
+	.notif-table {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		font: var(--t-xs) / 1.4 var(--font-mono);
+	}
+	.notif-row {
+		display: grid;
+		grid-template-columns: 24px 52px 1fr 70px 64px;
+		gap: var(--s-2);
+		align-items: center;
+		padding: var(--s-1) var(--s-2);
+		border-bottom: 1px solid var(--panel-border);
+	}
+	.notif-row--head {
+		color: var(--base5);
+		font-size: var(--t-3xs);
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		border-bottom: 0;
+	}
+	.notif-row--fixed {
+		color: var(--base6);
+	}
+	.notif-kind {
+		color: var(--base7);
+	}
+	.notif-rule {
+		color: var(--fg-alt);
+		font-family: var(--font-sans);
+	}
+	.notif-how select {
+		font: var(--t-3xs) / 1.2 var(--font-mono);
+		padding: 1px 4px;
+		background: var(--panel-bg-soft);
+		color: var(--fg);
+		border: 1px solid var(--panel-border);
+		border-radius: 3px;
+	}
+	.notif-how,
+	.notif-def {
+		color: var(--base5);
+		font-size: var(--t-3xs);
+	}
+	.notif-sep {
+		height: 1px;
+		background: var(--panel-border-strong);
+		margin: var(--s-1) 0;
+	}
+	@media (max-width: 720px) {
+		.notif-row {
+			grid-template-columns: 24px 44px 1fr;
+		}
+		.notif-row .notif-how,
+		.notif-row .notif-def,
+		.notif-row--head span:nth-child(n + 4) {
+			display: none;
+		}
 	}
 
 	/* Layers group — binding lists. */

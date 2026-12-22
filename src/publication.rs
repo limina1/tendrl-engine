@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod compose;
+pub mod insertion;
+pub mod relink;
+pub mod merge_request;
 pub mod tree_emit;
 pub mod event_util;
-pub mod merge_request;
 pub mod section_edit;
 
 /// Kind constants for NKBIP-01 publications
@@ -125,6 +127,13 @@ fn leaf_pub_event(
         .and_then(|v| v.as_str())
         .map(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
         .unwrap_or(false);
+    let links = event_web_links(leaf);
+    let anchors = match (effective_format.as_deref(), content.as_deref()) {
+        (Some(crate::mimetype::ASCIIDOC), Some(text)) => {
+            crate::epub_import::anchors::adoc_anchors(text)
+        }
+        _ => Vec::new(),
+    };
     PubLoadEvent::Leaf {
         addr,
         depth,
@@ -132,11 +141,34 @@ fn leaf_pub_event(
         content,
         relays,
         signed,
+        links,
         format,
         effective_format,
         format_source,
         format_from,
+        anchors,
     }
+}
+
+/// The `r` tags of an event that are web URLs, in order, deduplicated.
+pub fn event_web_links(event: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(tags) = event.get("tags").and_then(|v| v.as_array()) {
+        for t in tags {
+            let Some(t) = t.as_array() else { continue };
+            if t.first().and_then(|v| v.as_str()) != Some("r") {
+                continue;
+            }
+            let Some(url) = t.get(1).and_then(|v| v.as_str()) else { continue };
+            let lower = url.to_ascii_lowercase();
+            if (lower.starts_with("https://") || lower.starts_with("http://"))
+                && !out.iter().any(|u| u == url)
+            {
+                out.push(url.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn addr_filters(addrs: &[NAddr]) -> Vec<Value> {
@@ -995,6 +1027,10 @@ pub enum PubLoadEvent {
         /// the root's summary in its collapsible summary drawer.
         #[serde(default)]
         summary: Option<String>,
+        /// The index event's cover (`image`, else `thumb`) — the reader's
+        /// title card shows the root's.
+        #[serde(default)]
+        image: Option<String>,
         is_root: bool,
         children: Vec<PubChildRef>,
         /// Relays this index event has been seen on. Empty = local-only.
@@ -1032,6 +1068,11 @@ pub enum PubLoadEvent {
         relays: Vec<String>,
         #[serde(default = "default_true")]
         signed: bool,
+        /// The leaf's outward web links: every `r` tag holding an http(s)
+        /// URL, in tag order, deduplicated. Derived here so the reader
+        /// renders a link row without reading tags.
+        #[serde(default)]
+        links: Vec<String>,
         /// The node's own content format: its canonical `m` mimetype (legacy
         /// `format` tag accepted), `None` when it declares nothing.
         format: Option<String>,
@@ -1043,6 +1084,12 @@ pub enum PubLoadEvent {
         format_source: &'static str,
         /// The index whose declaration was inherited (when `inherited`).
         format_from: Option<NAddr>,
+        /// Explicit AsciiDoc anchors in `content` (`[#id]`, `[id=…]`,
+        /// `anchor:id[]`) with byte offsets, so the reader can follow a
+        /// `<<id>>` into another section. Empty unless the effective
+        /// format is AsciiDoc.
+        #[serde(default)]
+        anchors: Vec<crate::epub_import::anchors::Anchor>,
     },
     /// A node (index or leaf) failed to resolve. Counted toward `N` so the
     /// client's `i/N` still terminates cleanly.
@@ -1927,6 +1974,7 @@ impl<'a> PublicationEngine<'a> {
                     depth,
                     title: pub_.title.clone(),
                     summary: pub_.summary.clone(),
+                    image: pub_.image.clone(),
                     is_root,
                     children,
                     relays: pub_.relays.clone(),
@@ -2689,6 +2737,7 @@ impl<'a> PublicationEngine<'a> {
             coord: None,
             author: author.map(str::to_string),
             siblings: draft_siblings.to_vec(),
+            kind: None,
         };
         self.resolve_refs_batch(vec![item], policy, relays, mode_confirm)
             .await
@@ -2734,7 +2783,13 @@ impl<'a> PublicationEngine<'a> {
         }
         let mut parsed: Vec<ParsedItem> = Vec::new();
         for item in items {
-            let refs = nostrdown::parse(&item.content);
+            let kind = item.kind.or_else(|| {
+                item.coord
+                    .as_deref()
+                    .and_then(|c| c.split(':').next())
+                    .and_then(|k| k.parse().ok())
+            });
+            let refs = nostrdown::parse_with(&item.content, nostrdown::RefSyntax::for_kind(kind));
             if refs.is_empty() {
                 out.insert(item.key.clone(), Vec::new());
             } else {
@@ -3498,6 +3553,10 @@ pub struct ResolveItem {
     pub author: Option<String>,
     /// Inline draft sections (composer preview) — see [`DraftSibling`].
     pub siblings: Vec<DraftSibling>,
+    /// The kind of the event this content belongs to — picks the reference
+    /// syntax ([`crate::nostrdown::RefSyntax::for_kind`]). Absent → the
+    /// kind of `coord`, else documents' (nostrdown + NIP-27).
+    pub kind: Option<u32>,
 }
 
 /// Build the sibling index for a loaded publication tree — every section and
@@ -3605,7 +3664,17 @@ fn apply_event(
     resolved.summary = first_tag_value(event, "summary")
         .or_else(|| first_tag_value(event, "description"))
         .filter(|s| !s.is_empty())
-        .map(|s| cap_chars(&s, 280));
+        .map(|s| cap_chars(&s, 280))
+        // A definition (a `t: definition` 30041, the vocabulary answer)
+        // carries no summary tag; its hover card wants the sense it gives,
+        // so the first sentence of its content stands in.
+        .or_else(|| {
+            if crate::publication::insertion::is_definition(event) {
+                event.get("content").and_then(Value::as_str).and_then(first_sentence)
+            } else {
+                None
+            }
+        });
     resolved.author = first_tag_value(event, "author").filter(|a| !a.is_empty());
     resolved.image = first_tag_value(event, "image")
         .or_else(|| first_tag_value(event, "thumb"))
@@ -3620,6 +3689,30 @@ fn apply_event(
             .get("content")
             .and_then(Value::as_str)
             .map(str::to_string);
+    }
+}
+
+/// The first sentence of `content` (up to the first `.`, `!` or `?` that ends
+/// a word, or the first blank line), whitespace collapsed, capped at 280
+/// chars. `None` when there is no prose.
+fn first_sentence(content: &str) -> Option<String> {
+    let para = content.trim().split("\n\n").next().unwrap_or("").trim();
+    if para.is_empty() {
+        return None;
+    }
+    let mut end = para.len();
+    let bytes = para.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(b, b'.' | b'!' | b'?') && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            end = i + 1;
+            break;
+        }
+    }
+    let one: String = para[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        None
+    } else {
+        Some(cap_chars(&one, 280))
     }
 }
 
@@ -3797,6 +3890,21 @@ pub async fn build_signed_publication_events_via_signer(
         let n_tags = ComposeState::author_n_tags(&custom_tags);
         tags.extend(custom_tags);
         tags.extend(n_tags);
+        // The `m` MIME tag, from `format` when the author set one (Markdown
+        // otherwise) — a single-letter tag any client can filter on.
+        if !tags.iter().any(|t| t.first().map(String::as_str) == Some("m")) {
+            let mode = crate::tree::node::ContentMode::from_tags(&tags).unwrap_or_default();
+            tags.push(vec!["m".to_string(), mode.mimetype().to_string()]);
+        }
+        // What the section references, as tags: `r` for every web URL in
+        // the text, `w`/`ref`/`a`/`q`/`p` for nostrdown — the same emission
+        // the in-process builders make (`build_section_event_internal`,
+        // `tree_emit`). Author-supplied tags win on duplicates.
+        for t in crate::nostrdown::reference_tags(&section_content) {
+            if !tags.iter().any(|x| x[0] == t[0] && x.get(1) == t.get(1)) {
+                tags.push(t);
+            }
+        }
 
         let template = EventTemplate {
             kind: KIND_PUBLICATION_SECTION as u32,
@@ -4330,6 +4438,32 @@ mod tests {
             "sig": "0".repeat(128),
             "relays": relays
         })
+    }
+
+    #[test]
+    fn leaf_event_carries_adoc_anchors_only_for_asciidoc() {
+        let addr = NAddr { kind: 30041, pubkey: "a".repeat(64), d_tag: "s".into() };
+        let leaf = |m: &str| {
+            serde_json::json!({
+                "kind": 30041,
+                "tags": [["d", "s"], ["m", m]],
+                "content": "[#ch1-top]\nText anchor:ch1-x[]here\n",
+            })
+        };
+        let anchors_of = |ev: PubLoadEvent| match ev {
+            PubLoadEvent::Leaf { anchors, .. } => anchors,
+            _ => panic!("not a leaf"),
+        };
+        let adoc = anchors_of(leaf_pub_event(addr.clone(), 1, &leaf("text/asciidoc"), None));
+        let got: Vec<&str> = adoc.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(got, vec!["ch1-top", "ch1-x"]);
+        assert!(anchors_of(leaf_pub_event(addr.clone(), 1, &leaf("text/markdown"), None)).is_empty());
+        // Inherited AsciiDoc counts too.
+        let untagged = serde_json::json!({
+            "kind": 30041, "tags": [["d", "s"]], "content": "[#a]\np\n",
+        });
+        let inh = FormatInherit { mimetype: "text/asciidoc".into(), from: addr.clone() };
+        assert_eq!(anchors_of(leaf_pub_event(addr, 1, &untagged, Some(&inh))).len(), 1);
     }
 
     #[test]
@@ -6575,5 +6709,28 @@ mod tests {
         assert_eq!(diff.added.len(), 1);
         assert_eq!(diff.removed.len(), 1);
         assert!(diff.section_d_tag_by_t.is_empty());
+    }
+
+    fn blank_resolved() -> crate::nostrdown::ResolvedRef {
+        crate::nostrdown::ResolvedRef { kind: crate::nostrdown::RefKind::Ref, start: 0, end: 0, target: String::new(), label: String::new(), found: false, pending: false, naddr: None, coord: None, event_id: None, event_kind: None, content: None, title: None, summary: None, image: None, author: None, author_pubkey: None, created_at: None }
+    }
+
+    #[test]
+    fn a_definition_ref_resolves_with_its_first_sentence_as_summary() {
+        let ev = serde_json::json!({
+            "kind": 30041, "pubkey": "f".repeat(64), "created_at": 1, "content": "Two theories are incommensurable when the terms of one cannot be translated into the other. Background: Kuhn and Feyerabend, 1962.",
+            "tags": [["d", "b9w1qe"], ["title", "Incommensurability"], ["t", "definition"]]
+        });
+        let mut r = blank_resolved();
+        apply_event(&mut r, &ev, false, false);
+        assert_eq!(r.title.as_deref(), Some("Incommensurability"));
+        assert_eq!(r.summary.as_deref(), Some("Two theories are incommensurable when the terms of one cannot be translated into the other."));
+        // a plain section keeps the old behaviour: no summary without a tag
+        let plain = serde_json::json!({ "kind": 30041, "content": "Body. More.", "tags": [["d", "x"], ["title", "Plain"]] });
+        let mut r2 = blank_resolved();
+        apply_event(&mut r2, &plain, false, false);
+        assert!(r2.summary.is_none());
+        assert_eq!(first_sentence("  one two!  three"), Some("one two!".into()));
+        assert_eq!(first_sentence("\n\n"), None);
     }
 }

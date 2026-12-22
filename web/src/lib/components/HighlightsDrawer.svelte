@@ -8,14 +8,17 @@
 	import { marksOf, type Highlighter, type HighlightMark } from '$lib/discussions/highlights';
 	import { markSampleStyle } from '$lib/discussions/colors';
 	import MarkToggles from './MarkToggles.svelte';
+	import EventContent from './EventContent.svelte';
 	import type { HighlightAttached } from '$lib/api';
 	import { flattenThread } from '$lib/discussions/thread';
+	import { getActiveStore } from '$lib/wm/buffer-store.svelte';
 	import {
 		highlightDisplay,
 		ALPHA_MIN,
 		ALPHA_MAX
 	} from '$lib/discussions/highlight-display.svelte';
 	import ColorPicker from './ColorPicker.svelte';
+	import { shellKeys } from '$lib/wm/reader-actions';
 
 	export interface DrawerHighlight {
 		/** kind-9802 event id */
@@ -32,6 +35,8 @@
 		section_addr: string | null;
 		/** The highlight's style (`["highlighter", label, color]`), if any. */
 		highlighter?: Highlighter;
+		/** Made on an old version of its section (engine placement). */
+		stale?: boolean;
 	}
 
 	let {
@@ -43,13 +48,19 @@
 		onrefresh = null,
 		mypubkey = null,
 		labelFilter = $bindable(null),
+		hiddenAuthors = $bindable(new Set<string>()),
+		showOld = $bindable(false),
+		expanded = $bindable(new Set<string>()),
+		cursor = $bindable(null),
 		onrestyle = null,
 		onadopt = null,
 		ondelete = null,
 		attached = {},
 		canSign = false,
 		oncomment = null,
-		onannotate = null
+		onannotate = null,
+		onmenu = null,
+		onprofile = null
 	}: {
 		highlights: DrawerHighlight[];
 		/** What the list is narrowed to (e.g. "this page"); `null` = everything. */
@@ -69,6 +80,16 @@
 		/** Label filter (`null` = all, `''` = plain only) — the reader paints
 		 *  only the matching highlights too. */
 		labelFilter?: string | null;
+		/** Authors whose highlights are hidden — in the reader and greyed here. */
+		hiddenAuthors?: Set<string>;
+		/** Show highlights made on an old version of their section. */
+		showOld?: boolean;
+		/** Authors whose entries are listed open. Bindable so the reader can
+		 *  keep it across remounts. */
+		expanded?: Set<string>;
+		/** Where the keyboard cursor last sat — a highlight id or an author
+		 *  pubkey; `focusList` returns to it. */
+		cursor?: string | null;
 		/** Republish one of yours with a new style (`null` = plain). */
 		onrestyle?: ((id: string, highlighter: Highlighter | null) => Promise<void>) | null;
 		/** Someone else's style → the next capture starts with it. */
@@ -83,6 +104,10 @@
 		oncomment?: ((id: string, text: string) => Promise<void>) | null;
 		/** Annotate your own highlight — why it was made (kind 30041). */
 		onannotate?: ((id: string, text: string) => Promise<void>) | null;
+		/** Open the event menu on one highlight (the kind-9802). */
+		onmenu?: ((id: string) => void) | null;
+		/** Open an author's profile page. */
+		onprofile?: ((pubkey: string) => void) | null;
 	} = $props();
 
 	// One panel open at a time, under its entry: the comment thread + reply
@@ -176,6 +201,7 @@
 		const h = highlights.find((x) => x.id === id);
 		if (!h) return;
 		if (labelFilter !== null && (h.highlighter?.label ?? '') !== labelFilter) labelFilter = null;
+		if (h.stale && !showOld) showOld = true;
 		if (!expanded.has(h.pubkey)) expanded = new Set([...expanded, h.pubkey]);
 		select(h);
 		flashing = h.id;
@@ -208,11 +234,20 @@
 		out.sort((a, b) => a.label.localeCompare(b.label));
 		return { list: out, plain };
 	});
+	const staleCount = $derived(highlights.filter((h) => h.stale).length);
 	const visible = $derived(
-		labelFilter === null
-			? highlights
-			: highlights.filter((h) => (h.highlighter?.label ?? '') === labelFilter)
+		highlights.filter(
+			(h) =>
+				(showOld || !h.stale) &&
+				(labelFilter === null || (h.highlighter?.label ?? '') === labelFilter)
+		)
 	);
+	function toggleAuthor(pubkey: string) {
+		const next = new Set(hiddenAuthors);
+		if (next.has(pubkey)) next.delete(pubkey);
+		else next.add(pubkey);
+		hiddenAuthors = next;
+	}
 
 	async function republish(h: DrawerHighlight) {
 		if (!onrestyle || restyling) return;
@@ -268,13 +303,154 @@
 			.sort((a, b) => b.highlights.length - a.highlights.length);
 	});
 
-	// Multi-author expansion. Keeping it a Set lets the user keep two
-	// authors open at once to compare highlights side by side.
-	let expanded = $state<Set<string>>(new Set());
+	// Multi-author expansion (the `expanded` prop). Keeping it a Set lets the
+	// user keep two authors open at once to compare highlights side by side.
 	function toggle(pubkey: string) {
-		if (expanded.has(pubkey)) expanded.delete(pubkey);
-		else expanded.add(pubkey);
-		expanded = new Set(expanded);
+		const next = new Set(expanded);
+		if (next.has(pubkey)) next.delete(pubkey);
+		else next.add(pubkey);
+		expanded = next;
+	}
+
+	// ── Keyboard ────────────────────────────────────────────────────────
+	// Rows = author heads (their count ▸ button) and the entries under open
+	// authors, in list order. ↑↓ / j k move, Enter = the row's click (an
+	// author opens / closes, an entry scrolls the reader to it), → / l
+	// opens an author or steps into it, ← / h steps out or closes, p =
+	// profile, v = show / hide the author in the text, m = event menu.
+	// Handled keys stop here, so the shell's normal-mode keys don't also
+	// move the reader underneath.
+	const ROW = '.hl-author-row, .hl-entry';
+	function rows(): HTMLElement[] {
+		return listEl ? [...listEl.querySelectorAll<HTMLElement>(ROW)] : [];
+	}
+	function rowKey(el: HTMLElement): string | null {
+		return el.closest<HTMLElement>('[data-hl-id]')?.dataset.hlId ?? el.closest<HTMLElement>('[data-pk]')?.dataset.pk ?? null;
+	}
+	function focusRow(el: HTMLElement | undefined) {
+		if (!el) return;
+		el.focus({ preventScroll: true });
+		const list = listEl;
+		if (!list) return;
+		const top = el.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+		if (top < list.scrollTop) list.scrollTop = top - 4;
+		else if (top + el.offsetHeight > list.scrollTop + list.clientHeight)
+			list.scrollTop = top + el.offsetHeight - list.clientHeight + 4;
+	}
+	/** Put the keyboard in the list — on the remembered row when it is still
+	 *  there (its author expanded again if needed), else the first author. */
+	export function focusList() {
+		const find = () => {
+			if (!cursor || !listEl) return undefined;
+			const c = CSS.escape(cursor);
+			return (
+				listEl.querySelector<HTMLElement>(`[data-hl-id="${c}"] .hl-entry`) ??
+				listEl.querySelector<HTMLElement>(`[data-pk="${c}"] .hl-author-row`) ??
+				undefined
+			);
+		};
+		const h = cursor ? highlights.find((x) => x.id === cursor) : undefined;
+		if (h && !expanded.has(h.pubkey)) {
+			expanded = new Set([...expanded, h.pubkey]);
+			requestAnimationFrame(() => focusRow(find() ?? rows()[0]));
+			return;
+		}
+		focusRow(find() ?? rows()[0]);
+	}
+	export function hasFocus(): boolean {
+		return !!listEl && listEl.contains(document.activeElement);
+	}
+	function onListFocusIn(e: FocusEvent) {
+		const t = e.target as HTMLElement;
+		if (t.matches(ROW)) cursor = rowKey(t);
+	}
+	function onListKeydown(e: KeyboardEvent) {
+		if (e.ctrlKey || e.metaKey || e.altKey || shellKeys.leaderPending) return;
+		const t = e.target as HTMLElement;
+		if (!t.matches(ROW)) return; // typing in a panel / form
+		const all = rows();
+		const i = all.indexOf(t);
+		const pk = t.closest<HTMLElement>('[data-pk]')?.dataset.pk ?? null;
+		const isAuthor = t.classList.contains('hl-author-row');
+		const entryId = t.closest<HTMLElement>('[data-hl-id]')?.dataset.hlId ?? null;
+		const authorRow = () => t.closest<HTMLElement>('[data-pk]')?.querySelector<HTMLElement>('.hl-author-row') ?? undefined;
+		let handled = true;
+		switch (e.key) {
+			// Enter is the row's click — done here: the shell's normal-mode
+			// Enter preventDefaults on the window, which cancels a button's
+			// own activation.
+			case 'Enter':
+				t.click();
+				break;
+			case 'ArrowDown':
+			case 'j':
+				focusRow(all[Math.min(all.length - 1, i + 1)]);
+				break;
+			case 'ArrowUp':
+			case 'k':
+				focusRow(all[Math.max(0, i - 1)]);
+				break;
+			case 'Home':
+				focusRow(all[0]);
+				break;
+			case 'End':
+				focusRow(all[all.length - 1]);
+				break;
+			case 'ArrowRight':
+			case 'l':
+				if (isAuthor && pk) {
+					if (!expanded.has(pk)) toggle(pk);
+					else focusRow(all[i + 1]);
+				}
+				break;
+			case 'ArrowLeft':
+			case 'h':
+				if (!isAuthor) focusRow(authorRow());
+				else if (pk && expanded.has(pk)) toggle(pk);
+				break;
+			case 'p':
+				if (pk && onprofile) onprofile(pk);
+				break;
+			case 'v':
+				if (pk) toggleAuthor(pk);
+				break;
+			case 'm':
+				if (entryId && onmenu) onmenu(entryId);
+				break;
+			default:
+				handled = false;
+		}
+		if (handled) {
+			e.preventDefault();
+			e.stopPropagation();
+		}
+	}
+
+
+	// What hangs off a highlight — counted for the row's badges and the
+	// author header's totals, so a thread under a highlight is seen at a
+	// glance rather than found by hovering a 13px icon.
+	function annCount(id: string): number {
+		const a = attached[id];
+		return a?.annotations?.length ?? (a?.annotation ? 1 : 0);
+	}
+	function cmtCount(id: string): number {
+		return attached[id]?.comment_count ?? 0;
+	}
+	function plural(n: number, one: string): string {
+		return `${n} ${one}${n === 1 ? '' : 's'}`;
+	}
+	// Every annotation (anyone's) with its comments lives in the highlight's
+	// own view — the drawer only edits your own.
+	function openHighlightView(id: string) {
+		try {
+			getActiveStore().openBuffer({
+				className: 'work',
+				buffer: { id: `discussion:${id}`, kind: 'discussion-view', label: 'highlight', kicker: id.slice(0, 8) + '…' }
+			});
+		} catch {
+			onmenu?.(id);
+		}
 	}
 
 	function short(s: string, n: number): string {
@@ -288,7 +464,11 @@
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key !== 'Escape' || !open) return;
 		if (selected) selected = null;
-		else onclose();
+		else {
+			// Don't leave the keyboard on a row that slid off-screen.
+			if (hasFocus()) (document.activeElement as HTMLElement | null)?.blur();
+			onclose();
+		}
 	}
 </script>
 
@@ -326,6 +506,16 @@
 			/>
 			<span class="hl-alpha__v">{highlightDisplay.alpha}%</span>
 		</label>
+		{#if staleCount > 0}
+			<button
+				class="hl-filter hl-old-toggle"
+				class:on={showOld}
+				aria-pressed={showOld}
+				onclick={() => (showOld = !showOld)}
+				title="Highlights made on an earlier version of their section — the text may have changed since"
+				>{showOld ? 'showing' : 'hiding'} {staleCount} from old versions</button
+			>
+		{/if}
 		{#if labels.list.length}
 			<div class="hl-filters" role="group" aria-label="Filter by highlighter">
 				<button class="hl-filter" class:on={labelFilter === null} onclick={() => (labelFilter = null)}
@@ -352,31 +542,55 @@
 			</div>
 		{/if}
 	</div>
-	<ul class="hl-authors" bind:this={listEl}>
+	<p class="hl-keys" aria-hidden="true">↑↓ ⏎ ←→ · p profile · v hide · m menu · esc</p>
+	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+	<ul class="hl-authors" bind:this={listEl} onkeydown={onListKeydown} onfocusin={onListFocusIn}>
 		{#each groups as group (group.pubkey)}
 			{@const isOpen = expanded.has(group.pubkey)}
-			<li class="hl-author">
+			{@const hidden = hiddenAuthors.has(group.pubkey)}
+			{@const gAnn = group.highlights.reduce((n, h) => n + annCount(h.id), 0)}
+			{@const gCmt = group.highlights.reduce((n, h) => n + cmtCount(h.id), 0)}
+			<li class="hl-author" class:hidden data-pk={group.pubkey}>
+				<div class="hl-author-head">
+				<button
+					class="hl-swatch-btn"
+					onclick={() => toggleAuthor(group.pubkey)}
+					aria-pressed={!hidden}
+					aria-label={hidden ? 'Show this author\'s highlights' : 'Hide this author\'s highlights'}
+					title={hidden ? 'Hidden in the text — click to show' : 'Shown in the text — click to hide'}
+				>
+					<span class="hl-swatch" style="background: {hidden ? 'transparent' : group.swatch}; border-color: {group.swatch};"></span>
+				</button>
+				<button
+					class="hl-author-link"
+					onclick={() => (onprofile ? onprofile(group.pubkey) : toggle(group.pubkey))}
+					title={onprofile ? `Open profile — ${group.pubkey}` : group.pubkey}
+				>
+					{#if hasAuthorName(group.pubkey)}
+						<span class="hl-author-name">{getAuthorDisplayName(group.pubkey)}</span>
+					{:else}
+						<code class="hl-author-pk">{short(group.pubkey, 16)}</code>
+					{/if}
+				</button>
 				<button
 					class="hl-author-row"
 					onclick={() => toggle(group.pubkey)}
 					aria-expanded={isOpen}
+					aria-label="{isOpen ? 'Collapse' : 'Expand'} highlights ({group.highlights.length})"
 				>
-					<span class="hl-swatch" style="background: {group.swatch};"></span>
-					{#if hasAuthorName(group.pubkey)}
-						<span class="hl-author-name" title={group.pubkey}>
-							{getAuthorDisplayName(group.pubkey)}
-						</span>
-					{:else}
-						<code class="hl-author-pk">{short(group.pubkey, 16)}</code>
-					{/if}
+					{#if gAnn}<span class="hl-tot hl-tot--ann" title={plural(gAnn, 'annotation')}>✎ {gAnn}</span>{/if}
+					{#if gCmt}<span class="hl-tot hl-tot--cmt" title={plural(gCmt, 'comment')}>💬 {gCmt}</span>{/if}
 					<span class="hl-count">{group.highlights.length}</span>
 					<span class="hl-chevron" class:open={isOpen}>▸</span>
 				</button>
+				</div>
 				{#if isOpen}
 					<ul class="hl-entries">
 						{#each group.highlights as entry (entry.id)}
 							{@const mine = !!mypubkey && entry.pubkey === mypubkey}
 							{@const att = attached[entry.id]}
+							{@const nAnn = annCount(entry.id)}
+							{@const nCmt = cmtCount(entry.id)}
 							<li
 								class="hl-entry-wrap"
 								class:selected={selected === entry.id}
@@ -399,6 +613,9 @@
 										style="background: {entry.highlighter?.color ?? group.stripe};"
 									></span>
 									<span class="hl-body">
+										{#if entry.stale}
+											<span class="hl-old" title="Made on an earlier version of this section">old version</span>
+										{/if}
 										{#if entry.highlighter?.label}
 											<span class="hl-label" style={markSampleStyle(entry.highlighter)}
 												>{entry.highlighter.label}</span
@@ -418,6 +635,18 @@
 										><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" /></svg
 									>{#if att?.comment_count}<span class="hl-icon__n">{att.comment_count}</span>{/if}
 								</button>
+								{#if onmenu}
+									<button
+										class="hl-icon"
+										onclick={() => onmenu?.(entry.id)}
+										aria-label="Event menu"
+										title="Open this highlight's event menu"
+									>
+										<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"
+											><path d="M3 4.5h10M3 8h10M3 11.5h10" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg
+										>
+									</button>
+								{/if}
 								{#if mine && onannotate}
 									<button
 										class="hl-icon"
@@ -446,8 +675,29 @@
 									>
 								{/if}
 								</div>
+								{#if nAnn || nCmt}
+									<div class="hl-badges">
+										{#if nAnn}
+											<button
+												class="hl-badge hl-badge--ann"
+												onclick={() => openHighlightView(entry.id)}
+												title="Open the highlight with its annotations"
+												>✎ {plural(nAnn, 'annotation')}</button
+											>
+										{/if}
+										{#if nCmt}
+											<button
+												class="hl-badge hl-badge--cmt"
+												class:on={panel?.id === entry.id && panel.kind === 'comment'}
+												onclick={() => openPanel(entry.id, 'comment')}
+												title="Show the comments"
+												>💬 {plural(nCmt, 'comment')}</button
+											>
+										{/if}
+									</div>
+								{/if}
 								{#if att?.annotation && !(panel?.id === entry.id && panel.kind === 'annotate')}
-									<div class="hl-why" title="The highlighter's annotation">{att.annotation.content}</div>
+									<div class="hl-why" title="The highlighter's annotation"><EventContent event={att.annotation} /></div>
 								{/if}
 								{#if panel?.id === entry.id}
 									<div class="hl-panel">
@@ -455,7 +705,7 @@
 											{#each flattenThread(att?.comments ?? []) as node (node.event.id)}
 												<div class="hl-cmt" style="margin-left: {Math.min(node.depth, 4) * 10}px">
 													<span class="hl-cmt__by">{getAuthorDisplayName(node.event.pubkey)}</span>
-													<span class="hl-cmt__t">{node.event.content}</span>
+													<span class="hl-cmt__t"><EventContent event={node.event} /></span>
 												</div>
 											{:else}
 												<div class="hl-actions__hint">no comments yet</div>
@@ -640,6 +890,48 @@
 	}
 	.hl-icon.has {
 		color: var(--id-yours);
+	}
+	/* Attached-event badges: coloured like the event menu's chips
+	   (annotations red as their cards, comments orange) so a highlight
+	   with a thread under it reads as one at a glance. */
+	.hl-badges {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin: 0 8px 4px 22px;
+	}
+	.hl-badge {
+		font: inherit;
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		font-weight: 600;
+		padding: 1px 8px;
+		border-radius: 999px;
+		cursor: pointer;
+		border: 1px solid var(--badge-c);
+		color: var(--badge-c);
+		background: color-mix(in srgb, var(--badge-c) 14%, transparent);
+	}
+	.hl-badge:hover,
+	.hl-badge.on {
+		background: color-mix(in srgb, var(--badge-c) 28%, transparent);
+	}
+	.hl-badge--ann,
+	.hl-tot--ann {
+		--badge-c: var(--danger, #d64545);
+	}
+	.hl-badge--cmt,
+	.hl-tot--cmt {
+		--badge-c: #e8872b;
+	}
+	.hl-tot {
+		font-family: var(--font-mono);
+		font-size: calc(var(--t-xs) - 1px);
+		font-weight: 600;
+		padding: 0 5px;
+		border-radius: 999px;
+		color: var(--badge-c);
+		background: color-mix(in srgb, var(--badge-c) 14%, transparent);
 	}
 	.hl-why {
 		margin: 0 8px 4px 22px;
@@ -891,11 +1183,92 @@
 	.hl-author-row:hover {
 		background: var(--bg-surface);
 	}
+	.hl-author-head {
+		display: flex;
+		align-items: center;
+	}
+	/* Keyboard cursor: the whole author line / entry lights up, not just
+	   the count button that holds focus. */
+	.hl-author-head:has(.hl-author-row:focus-visible),
+	.hl-entry:focus-visible {
+		outline: 1px solid var(--accent, var(--fg));
+		outline-offset: -1px;
+		background: var(--bg-surface);
+	}
+	.hl-author-row:focus-visible {
+		outline: none;
+	}
+	/* The key hints show only while the keyboard is in the list. */
+	.hl-keys {
+		display: none;
+		margin: 0;
+		padding: 2px 10px;
+		font-family: var(--font-mono);
+		font-size: calc(var(--t-xs) - 1px);
+		color: var(--base5);
+		border-bottom: 1px solid var(--panel-border);
+	}
+	.hl-drawer:has(.hl-authors:focus-within) .hl-keys {
+		display: block;
+	}
+	.hl-author-head .hl-author-row {
+		flex: 1;
+		justify-content: flex-end;
+		min-width: 2.5rem;
+		padding-left: 4px;
+	}
+	.hl-author-link {
+		display: flex;
+		align-items: center;
+		min-width: 0;
+		max-width: 70%;
+		padding: 6px 4px;
+		background: transparent;
+		border: none;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.hl-author-link:hover .hl-author-name,
+	.hl-author-link:hover .hl-author-pk {
+		color: var(--fg);
+		text-decoration: underline;
+	}
+	.hl-swatch-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 6px 2px 6px 10px;
+		background: transparent;
+		border: none;
+		cursor: pointer;
+	}
 	.hl-swatch {
 		width: 10px;
 		height: 10px;
 		border-radius: 2px;
 		flex-shrink: 0;
+		border: 1.5px solid transparent;
+		box-sizing: border-box;
+	}
+	.hl-swatch-btn:hover .hl-swatch {
+		outline: 1px solid var(--base5);
+		outline-offset: 1px;
+	}
+	.hl-author.hidden .hl-author-row,
+	.hl-author.hidden .hl-entries {
+		opacity: 0.45;
+	}
+	.hl-old-toggle {
+		align-self: flex-start;
+	}
+	.hl-old {
+		align-self: flex-start;
+		padding: 0 5px;
+		border: 1px dashed var(--base5);
+		border-radius: 2px;
+		color: var(--base5);
+		font-size: calc(var(--t-xs) - 2px);
 	}
 	.hl-author-pk {
 		background: transparent;

@@ -1,5 +1,6 @@
 import { onIngested } from './network/ingest';
 import type {
+	TagValueCount,
 	BunkerConnectResponse,
 	BunkerStatus,
 	BookshelfResponse,
@@ -24,7 +25,6 @@ import type {
 	SessionRelays,
 	NetworkMode,
 	DocumentFile,
-	ImportResult,
 	IdentityStatus,
 	RepublishDiff,
 	HealthResponse,
@@ -96,6 +96,23 @@ export interface AiSettings {
 /** Partial AI settings update; all fields optional. */
 export interface AiSettingsUpdate {
 	enabled_tools?: string[];
+}
+
+/** How an external harness reaches the engine's MCP endpoint (`/mcp`). The
+ *  token rides along: the desktop API is unauthenticated, so this reveals
+ *  nothing a local caller could not already do. */
+export interface McpInfo {
+	url: string;
+	token: string;
+	token_path: string | null;
+	protocol_versions: string[];
+	enabled_tools: string[];
+	/** The one-liner that registers this engine in Claude Code. */
+	claude_mcp_add: string;
+}
+
+export function getMcpInfo(): Promise<McpInfo> {
+	return fetchJson<McpInfo>('/api/v1/mcp');
 }
 
 export function getAiSettings(): Promise<AiSettings> {
@@ -407,6 +424,10 @@ export interface ResolveNostrdownItem {
 	 *  `{{ref:slug}}` resolves in the composer's draft-reader preview before
 	 *  anything is published. Omit for published reads. */
 	siblings?: { title?: string; d_tag: string }[];
+	/** The kind of the event the content belongs to — picks the reference
+	 *  syntax engine-side: 1 / 1111 read NIP-27 `nostr:npub…` mentions only,
+	 *  anything else nostrdown + NIP-27. Absent → `coord`'s kind. */
+	kind?: number;
 }
 
 export async function resolveNostrdown(
@@ -472,7 +493,7 @@ function ndCacheKey(i: ResolveNostrdownItem): string {
 	const sib = i.siblings?.length
 		? ndFingerprint(i.siblings.map((s) => `${s.d_tag}:${s.title ?? ''}`).join('\n'))
 		: '';
-	return `${i.publication ?? ''}|${i.author ?? ''}|${i.coord ?? i.key}|${ndFingerprint(i.content)}|${sib}`;
+	return `${i.publication ?? ''}|${i.author ?? ''}|${i.coord ?? i.key}|${i.kind ?? ''}|${ndFingerprint(i.content)}|${sib}`;
 }
 function ndCountFound(m: Record<string, ResolvedRef[]>): number {
 	return Object.values(m).reduce((n, refs) => n + refs.filter((r) => r.found).length, 0);
@@ -1895,19 +1916,59 @@ export function listDocuments() {
 	return fetchJson<{ path: string; files: DocumentFile[]; count: number }>('/api/v1/documents');
 }
 
-export async function importDocument(file: File): Promise<ImportResult> {
+/** How deep the book's table of contents splits into sections. */
+export type ImportSplit = 'auto' | 'parts' | 'chapters';
+
+export interface ImportedSection {
+	title: string;
+	/** 2 = section, 3 = nested under the previous level-2 section. */
+	level: number;
+	/** AsciiDoc body, without its own heading line. */
+	content: string;
+}
+
+export interface ImportReport {
+	notes_inlined: number;
+	notes_kept: number;
+	dropped_items: string[];
+	images_skipped: number;
+	unresolved_links: string[];
+	warnings: string[];
+}
+
+/** A document converted to a publication for the composer (EPUB → AsciiDoc
+ *  split at its TOC; anything else keeps its text, one section per page /
+ *  heading). Nothing is stored or signed by the import. */
+export interface ImportedPublication {
+	title: string;
+	/** 30040 tags as [name, value] pairs. */
+	tags: [string, string][];
+	format: string;
+	sections: ImportedSection[];
+	report: ImportReport;
+}
+
+/** Convert a document into a publication: an upload (`File`, saved to the
+ *  documents folder) or a file already there (its name). */
+export async function importPublication(
+	source: File | string,
+	split: ImportSplit = 'auto'
+): Promise<ImportedPublication> {
 	const formData = new FormData();
-	formData.append('file', file);
-	const res = await fetch('/api/v1/import', { method: 'POST', body: formData });
+	if (typeof source === 'string') formData.append('filename', source);
+	else formData.append('file', source);
+	formData.append('split', split);
+	const res = await fetch('/api/v1/import/publication', { method: 'POST', body: formData });
 	if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 	return res.json();
 }
 
-export function parseDocument(filename: string) {
-	return fetchJson<ImportResult>('/api/v1/documents/parse', {
-		method: 'POST',
-		body: JSON.stringify({ filename })
-	});
+/** Delete a document from the folder (and its vectors from the index). */
+export function deleteDocument(name: string) {
+	return fetchJson<{ deleted: string; removed_vectors: number }>(
+		`/api/v1/documents/${encodeURIComponent(name)}`,
+		{ method: 'DELETE' }
+	);
 }
 
 // Fetch API
@@ -1994,6 +2055,8 @@ export function getRelayConfig() {
 		/** NIP-42 opt-in set: relays the engine authenticates to when
 		 *  challenged. Local-only, never published. */
 		auth: { urls: string[]; kinds: number[] };
+		/** Bulk-trusted relays: >50-event sends to only these skip the ask. */
+		bulk?: { urls: string[] };
 		/** Search relays — a per-relay flag. A search relay joins the read
 		 *  relays for every fetch whose kinds it serves. */
 		search: { urls: string[] };
@@ -2381,6 +2444,18 @@ export function prefetchEmbeddingModel() {
 	return fetchJson<EmbeddingStatusResponse>('/api/v1/embed/prefetch', { method: 'POST' });
 }
 
+/** Delete the vector index (memory + files). Resolves with the refreshed
+ *  status plus `freed_bytes`; 400 while an embed pass runs. */
+export function deleteEmbeddingIndex() {
+	return fetchJson<EmbeddingStatusResponse>('/api/v1/embed/delete-index', { method: 'POST' });
+}
+
+/** Unload the embedding model and delete its downloaded files. Resolves
+ *  with the refreshed status (`model_ready: false`) plus `freed_bytes`. */
+export function deleteEmbeddingModel() {
+	return fetchJson<EmbeddingStatusResponse>('/api/v1/embed/delete-model', { method: 'POST' });
+}
+
 /** Set which event kinds are eligible for embedding. Persists engine-side and
  *  returns the refreshed status. */
 export function setEmbedKinds(kinds: number[]) {
@@ -2588,6 +2663,17 @@ export interface DiscussionsListResponse {
 	/** Flat NIP-22 thread forest, built engine-side when `threaded` was set on
 	 *  an *event-id* query (no address to group by). Absent otherwise. */
 	threads?: ThreadNode[];
+	/** Per kind-9802 id (address queries): the section it renders in and
+	 *  whether it was made on an old version of that section. */
+	highlight_placement?: Record<string, HighlightPlacement>;
+}
+
+/** Engine-decided placement of one highlight (`discussions::place_highlights`). */
+export interface HighlightPlacement {
+	/** Section coordinate it renders in, or null (in no section's text). */
+	section: string | null;
+	/** Made on a version of its section other than the newest stored one. */
+	stale: boolean;
 }
 
 export function getDiscussionList(
@@ -2869,6 +2955,8 @@ export function restyleHighlight(req: {
 export interface HighlightAttached {
 	/** The highlighter's own annotation — a kind-30041 parented on the 9802. */
 	annotation: DiscussionEvent | null;
+	/** Every annotation on the 9802 (anyone's), the highlighter's first. */
+	annotations?: DiscussionEvent[];
 	/** Kind-1111 comments rooted at the 9802, threaded engine-side. */
 	comments: import('./discussions/thread').ThreadNode[];
 	comment_count: number;
@@ -2905,6 +2993,841 @@ export function deleteDiscussion(req: { event_id: string; reason?: string; relay
 	});
 }
 
+// ---------------------------------------------------------------------------
+// NKBIP-01 insertions (nips/NKBIP-01-insertions.org): reader-attached
+// kind-30041 sections anchored with NIP-22's root/parent vocabulary. All
+// derivation (anchor tags, promotion slot, the index copy) is engine-side;
+// the web only names places and renders what comes back.
+
+export type InsertionPlacement = 'annotation' | 'before' | 'after';
+
+export interface InsertionAnchor {
+	root: string;
+	root_kind: number;
+	root_pubkey: string;
+	parent: string;
+	parent_kind: number;
+	parent_pubkey: string;
+	parent_event_id?: string;
+	placement: InsertionPlacement;
+}
+
+export interface LoadedInsertion {
+	event: NostrEvent;
+	coordinate: string;
+	anchor: InsertionAnchor;
+	/** What the 30041 is: a note, a signed annotation request asking for
+	 *  notes (`t: annotation-request`), a bundle (a kind-30040 kasten), or a
+	 *  definition (`t: definition` — one event per term, the answer to a
+	 *  vocabulary request). Derived engine-side. */
+	role: 'note' | 'request' | 'bundle' | 'definition' | 'ask';
+	/** The request coordinate this note answers (`request` tag), when any. */
+	request?: string;
+	/** `role: 'ask'` — a kind-818 merge request whose target is this root
+	 *  or one of its sections; `anchor` is the target. */
+	merge_request?: { id: string; status: MergeStatus; content: string; pubkey: string };
+	/** A bundle's children (its `a` coordinates, in order) — a kind-30040
+	 *  insertion is a whole kasten attached to the publication. */
+	children?: string[];
+	/** Definitions: the term as written (the `title`). */
+	term?: string;
+	/** Definitions: listed by the user's glossary bundle for this root. */
+	promoted?: boolean;
+	/** Definitions: the glossary bundle coordinate (`30040:pk:d`) that
+	 *  lists it, when `promoted`. */
+	glossary?: string;
+	/** A note in reply: the coordinate of the annotation it answers (the
+	 *  `q` tag, when it names another annotation of this root). */
+	reply_to?: string;
+}
+
+/** Histograms over the whole root, computed engine-side BEFORE the author
+ *  filter is applied (the table's author bars show every author even while
+ *  one is selected). `by_author` values are hex pubkeys with the kind-0
+ *  display name in `label`; `by_parent` values are parent coordinates.
+ *  Notes only — request-30041s are not counted. */
+export interface InsertionCounts {
+	by_author: TagValueCount[];
+	by_parent: TagValueCount[];
+	total: number;
+}
+
+export interface InsertionsLoadResponse {
+	insertions: LoadedInsertion[];
+	source: { local_count: number; relay_count: number };
+	refreshed_at: number;
+	/** The same query in the search DSL (`A:<root> k:30041 by:…`). */
+	query: string;
+	/** Present when the request asked for `counts`. */
+	counts?: InsertionCounts;
+	/** Present when the request asked for `replies`: coordinate → number of
+	 *  kind-1111 comments threaded under that annotation (`A` = it). */
+	replies?: Record<string, number>;
+}
+
+/** The `#A` discovery pass — an explicit reader action, Confirm-gated when
+ *  `modeConfirm` is set (the fetch modal names the root and the author
+ *  filter). `local_only` never touches a relay. */
+export function loadInsertions(req: {
+	root: string;
+	authors?: string[];
+	policy?: 'local_only' | 'local_first' | 'fetch_always';
+	relays?: string[];
+	limit?: number;
+	modeConfirm?: boolean;
+	/** NIP-01 `since` (unix seconds) — the table's time filter. */
+	since?: number;
+	/** Ask for the root-wide histograms (`counts` on the response). */
+	counts?: boolean;
+	/** Ask for the per-annotation kind-1111 reply counts (`replies`). */
+	replies?: boolean;
+}) {
+	return fetchJson<InsertionsLoadResponse>('/api/v1/insertions/load', {
+		method: 'POST',
+		body: JSON.stringify({
+			root: req.root,
+			authors: req.authors ?? [],
+			policy: req.policy,
+			relays: req.relays ?? [],
+			limit: req.limit,
+			mode_confirm: req.modeConfirm ?? false,
+			since: req.since,
+			counts: req.counts ?? false
+		})
+	});
+}
+
+export interface InsertionRequest {
+	anchor: {
+		root: string;
+		parent?: string;
+		parent_event_id?: string;
+		placement?: 'attach' | 'before' | 'after';
+	};
+	title: string;
+	content: string;
+	format?: 'markdown' | 'org' | 'asciidoc' | 'plain';
+	context?: string;
+	tags?: string[][];
+	/** Coordinate of the annotation request (30041:pk:d) this note answers. */
+	request?: string;
+	/** A note in reply: the coordinate of the annotation (same root) it
+	 *  answers → a NIP-18 `q` tag. */
+	reply_to?: string;
+	/** `definition` stamps `t: definition` (+ `T` from the title): one
+	 *  event per term, the answer to a vocabulary request. */
+	role?: 'note' | 'definition';
+	sign_as?: 'user' | 'assistant';
+	broadcast?: boolean;
+	relays?: string[];
+}
+
+export interface InsertionPublishResponse extends PublishResponse {
+	event: NostrEvent;
+	coordinate: string;
+	anchor: InsertionAnchor;
+	signed_as: 'user' | 'assistant';
+}
+
+export function publishInsertion(req: InsertionRequest) {
+	return fetchJson<InsertionPublishResponse>('/api/v1/insertions', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+/** The exact unsigned kind-30041 the publish path would sign — same engine
+ *  builder, client tag stamped, pubkey filled for the named source. */
+export function previewInsertion(req: InsertionRequest): Promise<{
+	event: { kind: number; created_at: number; tags: string[][]; content: string; pubkey?: string };
+	anchor: InsertionAnchor;
+	sign_as: 'user' | 'assistant';
+}> {
+	return fetchJson('/api/v1/insertions/preview', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+export interface ForkRequest {
+	/** The index to copy: `30040:pubkey:d`. */
+	index: string;
+	/** The section to splice in: its coordinate or 64-hex id. */
+	insertion: string;
+	/** Override the slot the `insert` hint suggests. */
+	slot?: number;
+	sign_as?: 'user' | 'assistant';
+	broadcast?: boolean;
+	relays?: string[];
+	policy?: 'local_only' | 'local_first' | 'fetch_always';
+}
+
+export interface ForkPreview {
+	event: { kind: number; created_at: number; tags: string[][]; content: string; pubkey?: string };
+	index_id: string;
+	index_pubkey: string;
+	insertion: string;
+	/** false = a new version of your own index (same d); true = a derivative
+	 *  under your key with `p` + `E` to the copied index. */
+	derivative: boolean;
+	d_tag: string;
+	slot: number;
+	after?: string;
+	copied_tags: number;
+	sign_as: 'user' | 'assistant';
+	signer_pubkey?: string;
+}
+
+/** Promotion, unsigned: the copy process the publish would sign. */
+export function previewFork(req: ForkRequest) {
+	return fetchJson<ForkPreview>('/api/v1/publication/fork/preview', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+export interface ForkPublishResponse extends PublishResponse {
+	index: NostrEvent;
+	coordinate: string;
+	derivative: boolean;
+	slot: number;
+	signed_as: 'user' | 'assistant';
+}
+
+/** Promotion: republish the index with the insertion spliced in (own index →
+ *  new version; anyone else's → derivative). The insertion is untouched. */
+export function forkPublication(req: ForkRequest) {
+	return fetchJson<ForkPublishResponse>('/api/v1/publication/fork', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+// --- Glossary: per-event promotion of definitions -------------------------
+// A definition is promoted one event at a time into the user's *glossary
+// bundle* for the root — a kind-30040 in the appendix slot whose `a` tags
+// are the promoted definitions. Adding or removing a coordinate republishes
+// the bundle (same d) and, when the index is the user's own, the index with
+// `a → glossary` present exactly while the bundle is non-empty. The
+// definition events themselves are untouched. Engine-owned end to end.
+
+export interface UnsignedTemplate {
+	kind: number;
+	created_at: number;
+	tags: string[][];
+	content: string;
+	pubkey?: string;
+}
+
+export interface GlossaryRequest {
+	/** The publication: `30040:pubkey:d`. */
+	root: string;
+	/** Definition coordinates (`30041:pk:d`) to list in the glossary. */
+	add?: string[];
+	/** Definition coordinates to drop from it. */
+	remove?: string[];
+	sign_as?: 'user' | 'assistant';
+	broadcast?: boolean;
+	relays?: string[];
+}
+
+export interface GlossaryPreview {
+	/** The unsigned glossary bundle the publish would sign. */
+	glossary: UnsignedTemplate;
+	glossary_coordinate?: string;
+	/** The unsigned new version of the index — present only when the signer
+	 *  owns the root AND its `a → glossary` row must change (absent when the
+	 *  glossary is already listed, or when the index is not the signer's). */
+	index?: UnsignedTemplate | null;
+	index_coordinate?: string;
+	/** Whether the signer owns the root index. Decides the wording, not
+	 *  `index` (which is also absent when nothing about the index changes). */
+	owner?: boolean;
+	/** Definition coordinates the glossary lists after this change. */
+	promoted: string[];
+	/** …and before it. */
+	previous?: string[];
+	sign_as?: string;
+	signer_pubkey?: string;
+	note?: string;
+}
+
+export interface GlossaryPublishResponse extends PublishResponse {
+	glossary: NostrEvent;
+	/** The republished index, when it was the signer's own. */
+	index?: NostrEvent | null;
+	promoted: string[];
+	signed_as: 'user' | 'assistant';
+}
+
+/** Either promotion outcome the reader may need to react to. */
+export type PromotionResponse = ForkPublishResponse | GlossaryPublishResponse;
+
+export function previewGlossary(req: GlossaryRequest) {
+	return fetchJson<GlossaryPreview>('/api/v1/insertions/glossary/preview', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+export function publishGlossary(req: GlossaryRequest) {
+	return fetchJson<GlossaryPublishResponse>('/api/v1/insertions/glossary', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+// --- Relink: wrap the terms of a publication's definitions as coordinate refs
+// The engine rewrites the FIRST occurrence of each term per section as
+// `{{ref:<definition coordinate>|term as written}}` (code, headings, native
+// links and existing tokens skipped — nostrdown::link_terms), previews the
+// hunks and the unsigned templates, and publishes new versions of the
+// changed sections and, when the glossary selection changes, of the
+// glossary bundle and the index — all under the signer's own `d` tags.
+// A publication that is not the signer's is previewed only (`owner: false`);
+// the derivative + kind-818 path is plan Phase 5c step 4.
+
+export interface RelinkRequest {
+	/** The publication: `30040:pubkey:d`. */
+	root: string;
+	/** Definition coordinates to relink (default: every definition anchored
+	 *  to the root). */
+	definitions?: string[];
+	/** Glossary edit to publish alongside (per-event promotion). */
+	glossary?: { add?: string[]; remove?: string[] };
+	sign_as?: 'user' | 'assistant';
+	broadcast?: boolean;
+	relays?: string[];
+	/** Foreign root only: the checked destination relays the kind 818 (and the
+	 *  derivative) go to — the owner's inbox ∪ where the target was found ∪
+	 *  hints ∪ mine, as the preview listed them. */
+	destinations?: string[];
+}
+
+/** Why a relay is in the destination set (decision-asks-routing). */
+export type DestinationReason = 'inbox' | 'found_on' | 'hint' | 'mine';
+
+export interface Destination {
+	url: string;
+	reasons: DestinationReason[];
+}
+
+/** `POST /api/v1/merge-requests/destinations` — the Confirm-modal payload
+ *  for anything addressed to another pubkey. */
+export interface DestinationSet {
+	target?: string;
+	owner?: string;
+	destinations: Destination[];
+	/** At least one inbox / found-on relay is known. */
+	deliverable: boolean;
+	inbox_known: boolean;
+	provenance_known: boolean;
+	note?: string;
+}
+
+/** The derivative a non-owner's relink signs: index′ + one copy per changed
+ *  section (minted `d`, `E` → the copied version, `p` → its author). */
+export interface RelinkDerivativePreview {
+	index: UnsignedTemplate;
+	index_coordinate: string;
+	sections: { original: string; coordinate: string; template: UnsignedTemplate }[];
+	/** The unsigned kind 818 (`a` target · `e` base · `e … source` placeholder
+	 *  filled with index′'s id after signing · `p` owner). */
+	merge_request: UnsignedTemplate;
+	destinations: DestinationSet;
+}
+
+export interface RelinkHunk {
+	term: string;
+	/** The definition the occurrence now points at. */
+	coordinate: string;
+	/** The occurrence as written in the text. */
+	display: string;
+	/** Byte span in the original content. */
+	start: number;
+	end: number;
+	/** The line (paragraph) before and after the rewrite. */
+	line_before: string;
+	line_after: string;
+}
+
+export interface RelinkSection {
+	coordinate: string;
+	d: string;
+	title: string;
+	format?: string;
+	hunks: RelinkHunk[];
+	/** Tag rows the republish adds (`["a", <definition coordinate>]`). */
+	tags_added: string[][];
+	/** The unsigned new version (same `d`). */
+	template: UnsignedTemplate;
+}
+
+export interface RelinkPreview {
+	sections: RelinkSection[];
+	/** Section coordinates with no occurrence of any term. */
+	unchanged: string[];
+	skipped?: { coordinate: string; why: string }[];
+	/** Whether the signer owns the root index (and its sections). */
+	owner: boolean;
+	note?: string;
+	/** The index's next version, when the glossary selection changes it. */
+	index?: UnsignedTemplate | null;
+	/** The glossary bundle's next version, when a glossary edit was given. */
+	glossary?: UnsignedTemplate | null;
+	/** Definition coordinates the glossary lists after the edit. */
+	promoted?: string[];
+	sign_as?: 'user' | 'assistant';
+	signer_pubkey?: string | null;
+	/** Present when `owner` is false: the fork + merge-request path. */
+	derivative?: RelinkDerivativePreview | null;
+}
+
+export interface RelinkPublishResponse extends PublishResponse {
+	sections: { coordinate: string; event: NostrEvent }[];
+	index?: NostrEvent | null;
+	glossary?: NostrEvent | null;
+	hunk_count: number;
+	signed_as: 'user' | 'assistant';
+	promoted?: string[];
+	owner?: boolean;
+	/** Present when `owner` is false: what was signed under the requester's key. */
+	derivative?: {
+		index: NostrEvent;
+		index_coordinate: string;
+		sections: { original: string; coordinate: string; event: NostrEvent }[];
+	} | null;
+	merge_request?: { event: NostrEvent; id: string; destinations_used: string[] } | null;
+}
+
+export function getMergeRequestDestinations(body: {
+	target: string;
+	owner?: string;
+	policy?: 'local_only' | 'local_first' | 'fetch_always';
+	mode_confirm?: boolean;
+}) {
+	return fetchJson<DestinationSet>('/api/v1/merge-requests/destinations', {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Merge requests (kind 818, decision-merge-requests-818)
+// ---------------------------------------------------------------------------
+
+export type MergeStatus = 'open' | 'merged' | 'declined';
+
+export interface MergeRequest {
+	id: string;
+	pubkey: string;
+	created_at: number;
+	content: string;
+	/** The target: a 30040 or 30041 coordinate (30818 for NIP-54 fidelity). */
+	target: string;
+	target_kind?: number;
+	target_relay_hint?: string | null;
+	/** The version the change was made against. */
+	base?: string | null;
+	/** The derivative to merge (the `e … source` row). */
+	source?: string | null;
+	source_relay_hint?: string | null;
+	/** The `p`: who is asked. */
+	owner: string;
+	status: MergeStatus;
+	role: 'owner' | 'requester' | 'both';
+	/** The newest kind 7 by the owner, when any. */
+	verdict?: NostrEvent | null;
+	event: NostrEvent;
+}
+
+/** One line of a section diff: context, a removed line, or an added one. */
+export interface DiffHunk {
+	kind: 'context' | 'removed' | 'added';
+	line: string;
+	n_before?: number;
+	n_after?: number;
+}
+
+export interface MergeRequestDiffSection {
+	/** The owner's section (base) and the requester's derivative. */
+	original: string;
+	derivative: string;
+	title: string;
+	format?: string;
+	/** Hunks, each a run of lines. */
+	hunks: DiffHunk[][];
+	tags_added: string[][];
+	tags_removed: string[][];
+	/** The owner's NEXT version of this section (same `d`) — what merge signs. */
+	next: UnsignedTemplate;
+}
+
+export interface MergeRequestIndexDiff {
+	added: { coordinate: string; slot: number }[];
+	removed: string[];
+	moved: { coordinate: string; from: number; to: number }[];
+	unchanged: string[];
+	replaced: { original: string; derivative: string }[];
+}
+
+/** `GET /api/v1/merge-requests/:id/diff` — the engine pairs the source with
+ *  the base and computes the owner's next versions; the review renders it. */
+export interface MergeRequestDiff {
+	merge_request: MergeRequest;
+	status: MergeStatus;
+	role: 'owner' | 'requester' | 'both';
+	base: { coordinate: string; base_id?: string | null; current_id?: string | null; moved_on: boolean };
+	source: { coordinate: string; id: string };
+	sections: MergeRequestDiffSection[];
+	index: { diff: MergeRequestIndexDiff; next: UnsignedTemplate } | null;
+	definitions: { coordinate: string; term: string; promoted_in_source: boolean }[];
+	note?: string;
+	/** The assistant's local review record, when `review_ask` wrote one. */
+	review?: AskReview | null;
+}
+
+/** The assistant's structured review of an 818 — a LOCAL record written by
+ *  `review_ask` over MCP (never an event). Folded into the diff when present. */
+export interface AskReview {
+	id: string;
+	findings: string[];
+	recommendation: 'merge' | 'decline' | 'edit-first' | (string & {});
+	note?: string;
+	by?: string;
+	created_at: number;
+}
+export function getMergeRequestDiff(id: string) {
+	return fetchJson<MergeRequestDiff>(`/api/v1/merge-requests/${encodeURIComponent(id)}/diff`);
+}
+
+export interface MergeRequestMergeResponse extends Partial<PublishResponse> {
+	merged: boolean;
+	sections: { coordinate: string; event: NostrEvent }[];
+	index?: NostrEvent | null;
+	reaction: NostrEvent;
+	status: MergeStatus;
+}
+
+/** Merge = sign the owner's next versions (same `d`), react `+` on the 818,
+ *  optionally broadcast. Owner only. */
+export function mergeMergeRequest(id: string, body: { broadcast?: boolean } = {}) {
+	return fetchJson<MergeRequestMergeResponse>(`/api/v1/merge-requests/${encodeURIComponent(id)}/merge`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+/** Decline = react `-` on the 818 with an optional reason. Owner only. */
+export function declineMergeRequest(id: string, body: { reason?: string; broadcast?: boolean } = {}) {
+	return fetchJson<{ status: MergeStatus; reaction: NostrEvent } & Partial<PublishResponse>>(
+		`/api/v1/merge-requests/${encodeURIComponent(id)}/decline`,
+		{ method: 'POST', body: JSON.stringify(body) }
+	);
+}
+
+export interface MergeRequestList {
+	pubkey: string;
+	open: number;
+	requests: MergeRequest[];
+}
+
+export function listMergeRequests(q: { role?: 'owner' | 'requester' | 'all'; status?: 'open' | 'all'; pubkey?: string } = {}) {
+	const p = new URLSearchParams();
+	if (q.role) p.set('role', q.role);
+	if (q.status) p.set('status', q.status);
+	if (q.pubkey) p.set('pubkey', q.pubkey);
+	const qs = p.toString();
+	return fetchJson<MergeRequestList>(`/api/v1/merge-requests${qs ? '?' + qs : ''}`);
+}
+
+/** The owner's verdict on an 818: `+` = merged (they republished under their
+ *  own `d` first), `-` = declined; `reason` rides as the reaction's content. */
+export function reactToMergeRequest(body: { id: string; verdict: '+' | '-'; reason?: string; broadcast?: boolean }) {
+	return fetchJson<{ event: NostrEvent } & Partial<PublishResponse>>('/api/v1/merge-requests/react', {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export function previewRelink(req: RelinkRequest) {
+	return fetchJson<RelinkPreview>('/api/v1/publication/relink/preview', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+export function publishRelink(req: RelinkRequest) {
+	return fetchJson<RelinkPublishResponse>('/api/v1/publication/relink', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Annotation requests — "ask for notes about this place". Local records the
+// user's own agent reads over MCP (list_requests); optionally signed by the
+// user as a kind-30041 annotation on the section — the same shape as the
+// notes that answer it, which point back with a `request` tag. The list
+// merges records and signed requests; answered is derived from those
+// pointers. tendrl never runs the model for these.
+
+export interface AnnotationRequestAnswer {
+	summary: string;
+	coordinates: string[];
+	answered_at: number;
+	by?: string;
+}
+
+export interface AnnotationRequest {
+	id: string;
+	root: string;
+	parent: string;
+	parent_event_id?: string;
+	parent_title?: string;
+	title?: string;
+	task: string;
+	scope: string[];
+	context?: string;
+	output: 'notes' | 'kasten' | 'vocabulary' | 'ask';
+	/** `output: vocabulary` — the words to define (the `term` tags); empty =
+	 *  "find the words these events use but never define". */
+	terms: string[];
+	created_at: number;
+	status: 'open' | 'answered';
+	answer?: AnnotationRequestAnswer;
+	/** The signed annotation's id and `30041:pk:d` coordinate, when signed.
+	 *  Requests with no local record (`ev_…` ids) come from the event alone. */
+	event_id?: string;
+	coordinate?: string;
+	/** Style event coordinate (30078:pk:d) and its title when asked. */
+	style?: string;
+	style_title?: string;
+}
+
+/** A saved writing style: a local kind-30078 event tagged `tendrl-style`. */
+export interface WritingStyle {
+	coordinate: string;
+	d_tag: string;
+	pubkey: string;
+	title: string;
+	content: string;
+	created_at: number;
+	event_id: string;
+}
+
+export function listStyles() {
+	return fetchJson<{ styles: WritingStyle[]; count: number }>('/api/v1/styles');
+}
+
+export function createStyle(req: {
+	title: string;
+	content: string;
+	replace?: string;
+	sign_as?: 'user' | 'assistant';
+	broadcast?: boolean;
+}) {
+	return fetchJson<WritingStyle>('/api/v1/styles', { method: 'POST', body: JSON.stringify(req) });
+}
+
+export function createRequest(req: {
+	root: string;
+	parent?: string;
+	parent_event_id?: string;
+	parent_title?: string;
+	title?: string;
+	task: string;
+	scope?: string[];
+	context?: string;
+	output?: 'notes' | 'kasten' | 'vocabulary' | 'ask';
+	/** `output: vocabulary` — the highlighted words; the engine generates the
+	 *  content line from them ("define these words in the context of these
+	 *  events: …"). */
+	terms?: string[];
+	style?: string;
+	sign?: boolean;
+	broadcast?: boolean;
+	relays?: string[];
+}) {
+	return fetchJson<AnnotationRequest & { event?: NostrEvent }>('/api/v1/annotations/requests', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+/** The unsigned kind-30041 a request would sign — every event-creating
+ *  modal ends in this preview (the tags as they will be emitted). */
+/** The unsigned kind-30041 the create path would sign (`event`, with the
+ *  client tag; `pubkey` when an identity is active) plus the record it
+ *  would persist (`request`). Nothing is stored. */
+export interface RequestPreview {
+	event: { kind: number; content: string; tags: string[][]; created_at?: number; pubkey?: string };
+	request: AnnotationRequest;
+}
+export function previewRequest(req: {
+	root: string;
+	parent?: string;
+	parent_event_id?: string;
+	parent_title?: string;
+	title?: string;
+	task?: string;
+	scope?: string[];
+	context?: string;
+	output?: 'notes' | 'kasten' | 'vocabulary' | 'ask';
+	terms?: string[];
+	style?: string;
+}) {
+	return fetchJson<RequestPreview>('/api/v1/annotations/requests/preview', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Notifications — what is for the user, chosen by kind (plan Phase 5c step 5;
+// docs/zettel/feat-notifications.org). Rules are the engine's, per kind:
+// "addressed to me" is a tag, never a search the web builds.
+// ---------------------------------------------------------------------------
+
+/** The stable id of an engine rule row. */
+export type NotificationKey =
+	| '818'
+	| '7-on-my-818'
+	| 'request-on-mine'
+	| '1111'
+	| '9802'
+	| '7'
+	| '9735'
+	| '30045'
+	| 'any-p'
+	| (string & {});
+
+export interface NotificationRow {
+	key: NotificationKey;
+	kind: number;
+	id: string;
+	pubkey: string;
+	created_at: number;
+	/** The publication (`root`) and section (`parent`) it is anchored to,
+	 *  when the event names them (A/a, or an 818's target). */
+	anchor: { root?: string; parent?: string };
+	/** Engine-built one-liner ("npub1… highlighted §2 of On Method"). */
+	summary: string;
+	event: NostrEvent;
+	/** For asks: open | answered | merged | declined … (engine-derived);
+	 *  null until the engine resolves it. */
+	status?: string | null;
+	/** The verdict event (a kind 7 on my 818), when any. */
+	verdict?: unknown;
+}
+
+export interface NotificationCounts {
+	/** Rows that need an act from me (the fixed rules). */
+	acts: number;
+	/** Activity rows whose rule is set to `count` — the modeline's "M new". */
+	activity_count: number;
+	/** Activity rows whose rule is set to `list` — shown in the list only. */
+	activity_list: number;
+}
+
+export interface NotificationsResponse {
+	acts: NotificationRow[];
+	activity: NotificationRow[];
+	/** My own asks (the 818s I sent) with their verdicts. */
+	mine: NotificationRow[];
+	/** Asks for me that are settled (merged / declined) — only with `status=open`. */
+	done?: NotificationRow[];
+	counts: NotificationCounts;
+	/** Rows the user dismissed (×) that this listing hid. */
+	dismissed?: number;
+}
+
+export interface NotificationRule {
+	key: NotificationKey;
+	kind: number;
+	/** The engine's one-line rule ("a highlight of one of your sections"). */
+	label: string;
+	/** `{ kind: 'read' }`, or `{ kind: 'act', label }` for a fixed row. */
+	verb: { kind: 'read' } | { kind: 'act'; label: string };
+	/** True for the rows that need an act (always on, fixed). */
+	act: boolean;
+	fixed: boolean;
+	on: boolean;
+	how: 'count' | 'list';
+}
+
+export interface NotificationPrefs {
+	rules: NotificationRule[];
+}
+
+export function getNotifications(status: 'open' | 'all' = 'open'): Promise<NotificationsResponse> {
+	return fetchJson<NotificationsResponse>(`/api/v1/notifications?status=${status}`);
+}
+
+export function getNotificationPrefs(): Promise<NotificationPrefs> {
+	return fetchJson<NotificationPrefs>('/api/v1/notifications/prefs');
+}
+
+export function putNotificationPrefs(
+	entries: Record<string, { on: boolean; how: 'count' | 'list' }>
+): Promise<NotificationPrefs> {
+	return fetchJson<NotificationPrefs>('/api/v1/notifications/prefs', {
+		method: 'PUT',
+		body: JSON.stringify({ entries })
+	});
+}
+
+/** Drop rows from the notification list (local view state — nothing is
+ *  published). `restore` brings them back; `restore` with no ids, all of them. */
+export function dismissNotifications(ids: string[], restore = false): Promise<NotificationsResponse> {
+	return fetchJson<NotificationsResponse>('/api/v1/notifications/dismiss', {
+		method: 'POST',
+		body: JSON.stringify({ ids, restore })
+	});
+}
+
+/** One Confirm-gated relay pull: a filter per enabled rule on my read relays
+ *  ∪ the provenance relays of my own events. Returns the refreshed list. */
+export function fetchNotifications(body: {
+	policy?: 'local_first' | 'fetch_always';
+	relays?: string[];
+	mode_confirm?: boolean;
+} = {}): Promise<NotificationsResponse> {
+	return fetchJson<NotificationsResponse>('/api/v1/notifications/fetch', {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export function listRequests(q: { root?: string; parent?: string; status?: 'open' | 'answered' | 'all' } = {}) {
+	const p = new URLSearchParams();
+	if (q.root) p.set('root', q.root);
+	if (q.parent) p.set('parent', q.parent);
+	if (q.status) p.set('status', q.status);
+	const qs = p.toString();
+	return fetchJson<{ requests: AnnotationRequest[]; open: number; count: number }>(
+		`/api/v1/annotations/requests${qs ? `?${qs}` : ''}`
+	);
+}
+
+export function deleteRequest(id: string) {
+	return fetchJson<{ deleted: string }>(`/api/v1/annotations/requests/${encodeURIComponent(id)}`, {
+		method: 'DELETE'
+	});
+}
+
+export function answerRequest(id: string, body: { summary: string; coordinates?: string[]; sign_as?: 'user' | 'assistant' }) {
+	return fetchJson<AnnotationRequest>(`/api/v1/annotations/requests/${encodeURIComponent(id)}/answer`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export function reopenRequest(id: string) {
+	return fetchJson<AnnotationRequest>(`/api/v1/annotations/requests/${encodeURIComponent(id)}/reopen`, {
+		method: 'POST'
+	});
+}
 // ===================== Paid model services (ppq.ai / routstr) =====================
 // Engine-owned accounts: keys live in <data_dir>/providers.json and never
 // reach the browser un-redacted (except the one-shot `reveal`).
@@ -3537,11 +4460,54 @@ export function getBroadcastPlan(root: { coord?: string; id?: string }): Promise
 
 /** Re-send the picked (already-signed) events to the picked relays —
  *  works in every network mode, local included. */
-export function broadcastSelected(ids: string[], relays: string[]): Promise<BroadcastSendResult> {
+/** `clientOp` (8–64 of `[A-Za-z0-9-]`) names the operation
+ *  `op-client-<clientOp>`, so the caller can stop it with cancelPublish. */
+export function broadcastSelected(
+	ids: string[],
+	relays: string[],
+	clientOp?: string
+): Promise<BroadcastSendResult> {
 	return fetchJson('/api/v1/broadcast/send', {
 		method: 'POST',
-		body: JSON.stringify({ ids, relays })
+		body: JSON.stringify({ ids, relays, client_op: clientOp })
 	});
+}
+
+export interface BroadcastDeleteResult {
+	/** Events the deletion requests name. */
+	targets: number;
+	/** Kind-5 events signed (one kind each, ≤ max_tags tags each). */
+	deletions: number;
+	/** Tag ceiling per deletion event: the strictest relay's NIP-11 report, else 100. */
+	max_tags: number;
+	/** Where max_tags came from. */
+	limit_note: string;
+	relays: { relay: string; accepted: number; rejected: number; message: string | null }[];
+}
+
+/** Sign NIP-09 deletion requests for the picked events (all must be the
+ *  active signer's own), store them, send them to the picked relays — in
+ *  every network mode, like broadcastSelected. */
+export function deleteSelected(
+	ids: string[],
+	relays: string[],
+	reason?: string,
+	clientOp?: string
+): Promise<BroadcastDeleteResult> {
+	return fetchJson('/api/v1/broadcast/delete', {
+		method: 'POST',
+		body: JSON.stringify({ ids, relays, reason, client_op: clientOp })
+	});
+}
+
+/** Stop an in-flight publish / broadcast by its operation id. Events a
+ *  relay already accepted stay there. */
+export async function cancelPublish(operationId: string): Promise<boolean> {
+	const r = await fetchJson<{ cancelled: boolean }>('/api/v1/network/publish-cancel', {
+		method: 'POST',
+		body: JSON.stringify({ operation_id: operationId })
+	});
+	return r.cancelled;
 }
 
 export function mirrorNarration(req: { url: string; server?: string }): Promise<{
@@ -3762,33 +4728,8 @@ export function sectionEditPublish(req: SectionEditRequest): Promise<SectionEdit
 	return fetchJson('/api/v1/section-edit/publish', { method: 'POST', body: JSON.stringify(req) });
 }
 
-export type MergeStatus = 'open' | 'merged' | 'declined';
-
-export interface MergeRequestRow {
-	id: string;
-	pubkey: string;
-	created_at: number;
-	content: string;
-	target: string;
-	target_kind: number;
-	base?: string;
-	source?: string;
-	owner: string;
-	status: MergeStatus;
-	role: 'owner' | 'requester' | 'both';
-	verdict?: unknown;
-	event: unknown;
-}
-
-export function listMergeRequests(opts: {
-	role?: 'owner' | 'requester' | 'all';
-	status?: 'open' | 'all';
-} = {}): Promise<{ pubkey: string; requests: MergeRequestRow[]; open: number }> {
-	const q = new URLSearchParams();
-	if (opts.role) q.set('role', opts.role);
-	if (opts.status) q.set('status', opts.status);
-	return fetchJson(`/api/v1/merge-requests?${q.toString()}`);
-}
+/** The 818 list row — the same shape as `MergeRequest`. */
+export type MergeRequestRow = MergeRequest;
 
 export interface MergeReview {
 	merge_request: MergeRequestRow;
@@ -3813,22 +4754,15 @@ export function reviewMergeRequest(id: string): Promise<MergeReview> {
 	return fetchJson(`/api/v1/merge-requests/${encodeURIComponent(id)}/diff`);
 }
 
-export function mergeMergeRequest(
-	id: string,
-	opts: { broadcast?: boolean } = {}
-): Promise<{ merged: boolean; status: MergeStatus; relays_used: string[] }> {
-	return fetchJson(`/api/v1/merge-requests/${encodeURIComponent(id)}/merge`, {
-		method: 'POST',
-		body: JSON.stringify({ broadcast: !!opts.broadcast })
-	});
-}
 
-export function declineMergeRequest(
-	id: string,
-	opts: { reason?: string; broadcast?: boolean } = {}
-): Promise<{ status: MergeStatus }> {
-	return fetchJson(`/api/v1/merge-requests/${encodeURIComponent(id)}/decline`, {
-		method: 'POST',
-		body: JSON.stringify({ reason: opts.reason, broadcast: !!opts.broadcast })
-	});
+/** Hosts the reader loads images from without asking (`<data_dir>/media.json`). */
+export interface MediaPrefs {
+	image_hosts: string[];
+}
+export function getMediaPrefs(): Promise<MediaPrefs> {
+	return fetchJson('/api/v1/media/prefs');
+}
+/** Add / remove hosts (a URL's host is taken); answers with the list. */
+export function updateMediaPrefs(change: { add?: string[]; remove?: string[] }): Promise<MediaPrefs> {
+	return fetchJson('/api/v1/media/prefs', { method: 'PUT', body: JSON.stringify(change) });
 }

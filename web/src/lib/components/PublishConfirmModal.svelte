@@ -34,10 +34,13 @@
 		return n === 1 ? '' : 's';
 	}
 
+	// The picker's delete mode: the intent lists the events to retract.
+	const isDelete = $derived(intent.label.startsWith('Delete'));
+
 	// The "function" line — what this publish replicates, in words.
 	const functionLine = $derived.by(() => {
 		if (!manifest) return intent.label;
-		if (isPublication) {
+		if (isPublication || isDelete) {
 			const parts: string[] = [];
 			if (manifest.index_count > 0)
 				parts.push(`${manifest.index_count} index${manifest.index_count === 1 ? '' : 'es'}`);
@@ -46,6 +49,7 @@
 			const other = manifest.total - manifest.index_count - manifest.section_count;
 			if (other > 0) parts.push(`${other} other`);
 			const shape = parts.join(' + ');
+			if (isDelete) return `Delete ${manifest.total} event${plural(manifest.total)} — ${shape}`;
 			return `Replicate ${shape}${manifest.nested ? ' · nested tree' : ''}`;
 		}
 		return `Broadcast ${manifest.total} event${plural(manifest.total)}`;
@@ -95,10 +99,15 @@
 	const procedure = $derived.by(() => {
 		const n = selectedRelays.length;
 		const evs = manifest?.total ?? intent.event_ids.length;
-		const steps = [
-			`Broadcast ${evs} event${plural(evs)} → ${n} relay${plural(n)}`,
-			'Record relay provenance for accepted events'
-		];
+		const steps = isDelete
+			? [
+					`Sign NIP-09 deletion requests naming ${evs} event${plural(evs)}`,
+					`Send them → ${n} relay${plural(n)}`
+				]
+			: [
+					`Broadcast ${evs} event${plural(evs)} → ${n} relay${plural(n)}`,
+					'Record relay provenance for accepted events'
+				];
 		return steps;
 	});
 
@@ -139,14 +148,38 @@
 		if (selectedRelays.length === 0) return;
 		resolveConfirm(true, selectedRelays);
 	}
+	// Bulk: yes, and mark these relays bulk-trusted (engine `bulk` set, the
+	// relays screen's `bulk` flag) — a later >50-event send to only these
+	// goes out without this question.
+	async function confirmAndTrust() {
+		if (selectedRelays.length === 0) return;
+		const relays = [...selectedRelays];
+		resolveConfirm(true, relays);
+		const saved = await Promise.allSettled(relays.map((u) => addRelay('bulk', u)));
+		const short = relays.map((u) => u.replace(/^wss?:\/\//, '')).join(', ');
+		if (saved.every((s) => s.status === 'fulfilled'))
+			app.pushToast(`Bulk sends to ${short} won't ask again — the relays screen's bulk flag undoes it`, 'success', 4000);
+		else app.pushToast(`Sent, but couldn't save the bulk flag for ${short}`, 'error', 4000);
+	}
 	function cancel() {
 		resolveConfirm(false);
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') cancel();
-		if (e.key === 'Enter' && (e.target as HTMLElement).tagName !== 'INPUT') confirm();
+		// A bulk send wants a deliberate click, not a stray Enter.
+		if (e.key === 'Enter' && !intent.bulk && (e.target as HTMLElement).tagName !== 'INPUT') confirm();
 	}
+
+	const eventCount = $derived(manifest?.total ?? intent.event_ids.length);
+	const deletion = $derived(manifest?.deletion ?? null);
+	const verb = $derived(
+		isDelete
+			? 'send deletion requests for'
+			: intent.label.startsWith('Broadcast') || !isPublication
+				? 'broadcast'
+				: 'publish'
+	);
 
 	function entryTitle(e: { title?: string; d_tag?: string; event_id: string }): string {
 		return e.title || e.d_tag || `${e.event_id.slice(0, 12)}…`;
@@ -166,11 +199,33 @@
 	>
 		<header class="rf-header">
 			<h3 class="rf-title">
-				<span class="rf-pattern">{isPublication ? 'publication' : 'broadcast'}</span>
+				<span class="rf-pattern">{isDelete ? 'delete' : isPublication ? 'publication' : 'broadcast'}</span>
 				{intent.label}
 			</h3>
 			<button class="rf-close" onclick={cancel} aria-label="Close">×</button>
 		</header>
+
+		{#if intent.bulk}
+			<div class="rf-bulk" role="alert">
+				{#if deletion}
+					<strong class="rf-bulk-ask">Are you sure</strong> you want to send
+					<strong class="rf-bulk-events">{deletion.requests} deletion event{plural(deletion.requests)}</strong>
+					to request deletions for
+					<strong class="rf-bulk-targets">{deletion.targets} event{plural(deletion.targets)}</strong> on
+					<strong class="rf-bulk-to">{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+					<div class="rf-bulk-note">
+						≤ {deletion.max_tags} tags per deletion event — {deletion.limit_note}
+					</div>
+				{:else}
+					<strong class="rf-bulk-ask">Are you sure</strong> you want to {verb}
+					<strong class="rf-bulk-events">{eventCount} event{plural(eventCount)}</strong> to
+					<strong class="rf-bulk-to">{selectedRelays.length} relay{plural(selectedRelays.length)}</strong>?
+				{/if}
+				<div class="rf-bulk-relays">
+					{selectedRelays.map((u) => u.replace(/^wss?:\/\//, '')).join(' · ') || 'no relay selected'}
+				</div>
+			</div>
+		{/if}
 
 		<!-- Function: what's being replicated, in words (not JSON). -->
 		<div class="rf-section">
@@ -282,15 +337,37 @@
 
 		<footer class="rf-footer">
 			<button class="rf-action rf-action--ghost" onclick={cancel}>Cancel</button>
-			<button
-				class="rf-action rf-action--primary"
-				onclick={confirm}
-				disabled={selectedRelays.length === 0}
-			>
-				{isPublication ? 'Publish' : 'Broadcast'} to {selectedRelays.length} relay{plural(
-					selectedRelays.length
-				)}
-			</button>
+			<span class="rf-actions">
+				<button
+					class="rf-action rf-action--primary"
+					onclick={confirm}
+					disabled={selectedRelays.length === 0}
+				>
+					{#if intent.bulk && deletion}
+						Yes, send {deletion.requests} deletion event{plural(deletion.requests)} to {selectedRelays.length} relay{plural(
+							selectedRelays.length
+						)}
+					{:else if intent.bulk}
+						Yes, send {eventCount} event{plural(eventCount)} to {selectedRelays.length} relay{plural(
+							selectedRelays.length
+						)}
+					{:else}
+						{isPublication ? 'Publish' : 'Broadcast'} to {selectedRelays.length} relay{plural(
+							selectedRelays.length
+						)}
+					{/if}
+				</button>
+				{#if intent.bulk}
+					<button
+						class="rf-action rf-action--default"
+						onclick={confirmAndTrust}
+						disabled={selectedRelays.length === 0}
+						title="Send, and from now on send more than 50 events to these relays without asking (the relays screen's bulk flag)"
+					>
+						Yes + don't ask again for these relays
+					</button>
+				{/if}
+			</span>
 		</footer>
 	</div>
 </div>
@@ -382,6 +459,44 @@
 		padding: 0 5px;
 		border-radius: 2px;
 		margin-left: 6px;
+	}
+	.rf-bulk {
+		margin: 8px 0;
+		padding: 10px 12px;
+		border: 1px solid var(--red);
+		border-left: 4px solid var(--red);
+		border-radius: var(--r-sm, 3px);
+		font-size: 1.1em;
+	}
+	/* One type for the question's three parts, one colour each:
+	   red "ARE YOU SURE", orange event count, green relay count. */
+	.rf-bulk strong {
+		font-weight: 700;
+		font-size: 1.25em;
+	}
+	.rf-bulk-ask {
+		color: var(--red);
+		text-transform: uppercase;
+	}
+	.rf-bulk-events {
+		color: var(--orange);
+	}
+	.rf-bulk-to {
+		color: var(--green);
+	}
+	.rf-bulk-targets {
+		color: var(--fg);
+	}
+	.rf-bulk-note {
+		margin-top: 4px;
+		font-size: var(--t-sm);
+		color: var(--base7);
+	}
+	.rf-bulk-relays {
+		margin-top: 4px;
+		font-size: var(--t-sm);
+		color: var(--base7);
+		word-break: break-all;
 	}
 	.rf-function {
 		margin: 0;
@@ -539,6 +654,16 @@
 		flex-shrink: 0;
 	}
 
+	.rf-actions {
+		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		gap: 6px;
+	}
+	.rf-action--default {
+		border-color: var(--green);
+		color: var(--green);
+	}
 	.rf-footer {
 		display: flex;
 		justify-content: flex-end;

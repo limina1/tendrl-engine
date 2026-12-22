@@ -185,6 +185,32 @@ pub(crate) async fn publish_and_verify(
     let per_relay = loop {
         tokio::select! {
             res = &mut all => break res,
+            // Stopped by the user: dropping `all` drops every relay's
+            // socket work mid-batch. What a relay already took stays there;
+            // the rest is reported as not sent.
+            _ = op.cancelled() => {
+                let done: usize = st.iter().map(|s| s.done).sum();
+                let ok: usize = st.iter().map(|s| s.ok).sum();
+                op.progress(
+                    format!("stopped — {ok}/{total} confirmed before the stop, the rest not sent"),
+                    done,
+                    Some(total),
+                );
+                return relays
+                    .iter()
+                    .flat_map(|relay| {
+                        ids.iter().map(move |id| PublishResult {
+                            relay_url: relay.clone(),
+                            success: false,
+                            message: Some("stopped by you".into()),
+                            event_id: id.clone(),
+                            refusal: None,
+                            authenticated: false,
+                            unconfirmed: false,
+                        })
+                    })
+                    .collect();
+            }
             Some(m) = rx.recv() => {
                 let ri = match m {
                     Msg::Phase(ri, p) => { st[ri].phase = p; ri }
@@ -534,6 +560,10 @@ fn git_branch() -> Option<String> {
 // ============================================================================
 
 use crate::nip19;
+pub mod insertions;
+pub mod notifications;
+pub mod requests;
+pub mod styles;
 
 /// POST /api/v1/decode body.
 #[derive(Debug, Deserialize)]
@@ -1067,6 +1097,11 @@ pub struct ResolveNostrdownItem {
     /// nostrdb via `publication`).
     #[serde(default)]
     pub siblings: Vec<crate::publication::DraftSibling>,
+    /// The kind of the event the content belongs to: 1 / 1111 read NIP-27
+    /// `nostr:npub…` mentions only, everything else nostrdown + NIP-27.
+    /// Absent → the kind of `coord`, else nostrdown + NIP-27.
+    #[serde(default)]
+    pub kind: Option<u32>,
 }
 
 /// POST /api/v1/nostrdown/resolve body. Batched so the reader resolves every
@@ -1139,6 +1174,7 @@ pub async fn resolve_nostrdown_handler(
             coord: item.coord,
             author: item.author,
             siblings: item.siblings,
+            kind: item.kind,
         })
         .collect();
     let refs = pub_engine
@@ -1404,6 +1440,38 @@ pub async fn feed_kinds_put_handler(
     }
     prefs.save(engine.data_dir())?;
     Ok(Json(prefs.view()))
+}
+
+/// `GET /api/v1/media/prefs` — the hosts the reader loads images from.
+pub async fn media_prefs_get_handler(
+    State(engine): State<AppState>,
+) -> Result<Json<crate::media_prefs::MediaPrefs>, EngineError> {
+    Ok(Json(crate::media_prefs::MediaPrefs::load(engine.data_dir())))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaPrefsUpdate {
+    /// Hosts (or URLs — their host is taken) to trust for images.
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+/// `PUT /api/v1/media/prefs` — add / remove image hosts; answers with the list.
+pub async fn media_prefs_put_handler(
+    State(engine): State<AppState>,
+    Json(update): Json<MediaPrefsUpdate>,
+) -> Result<Json<crate::media_prefs::MediaPrefs>, EngineError> {
+    let mut prefs = crate::media_prefs::MediaPrefs::load(engine.data_dir());
+    for h in &update.remove {
+        prefs.remove_host(h);
+    }
+    for h in &update.add {
+        prefs.add_host(h)?;
+    }
+    prefs.save(engine.data_dir())?;
+    Ok(Json(prefs))
 }
 
 /// The feed-row shape of a publication (`PublicationSummary` on the web):
@@ -2784,6 +2852,197 @@ pub async fn import_document_handler(
     Ok(Json(resp))
 }
 
+/// The basename of an uploaded / named document (no directory parts — the
+/// upload is saved under it, and a stored file is read from it), refused
+/// when empty or a dot entry.
+fn document_basename(filename: &str) -> Result<String, EngineError> {
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if base.is_empty() || base == "." || base == ".." {
+        return Err(EngineError::InvalidFilter("No file name given".into()));
+    }
+    Ok(base)
+}
+
+fn document_ext(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Validate an `/import/publication` file: its basename and the split depth
+/// (EPUB only). Any extension `document::SUPPORTED_EXTENSIONS` lists is
+/// accepted (case-insensitive); anything else is a 400.
+fn validate_publication_upload(
+    filename: &str,
+    split: Option<&str>,
+) -> Result<(String, crate::epub_import::SplitDepth), EngineError> {
+    let base = document_basename(filename)?;
+    if !crate::document::SUPPORTED_EXTENSIONS.contains(&document_ext(&base).as_str()) {
+        return Err(EngineError::InvalidFilter(format!(
+            "Can't open {base} as a publication (supported: {})",
+            crate::document::SUPPORTED_EXTENSIONS.join(", ")
+        )));
+    }
+    let split = split
+        .map(crate::epub_import::SplitDepth::parse)
+        .unwrap_or_default();
+    Ok((base, split))
+}
+
+/// POST /api/v1/import/publication — a document converted into a 30040/30041
+/// publication for the composer. Multipart: `file` (an upload, saved to the
+/// documents folder) or `filename` (one already in the folder), plus `split`
+/// = `auto` | `parts` | `chapters` for an EPUB. An EPUB becomes AsciiDoc split
+/// at its table of contents; every other format keeps its text, one section
+/// per extracted page / heading (`document::to_publication`). No event is
+/// stored, nothing is signed.
+pub async fn import_publication_handler(
+    State(engine): State<AppState>,
+    mut multipart: axum::extract::Multipart,
+) -> Result<Json<crate::epub_import::ImportedPublication>, EngineError> {
+    let mut filename = String::new();
+    let mut file_bytes = Vec::new();
+    let mut stored: Option<String> = None;
+    let mut split: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| EngineError::Database(format!("Multipart error: {e}")))?
+    {
+        let read_text = |r: std::result::Result<String, axum::extract::multipart::MultipartError>| {
+            r.map_err(|e| EngineError::Database(format!("Read error: {e}")))
+        };
+        match field.name() {
+            Some("file") => {
+                filename = field.file_name().unwrap_or("upload").to_string();
+                file_bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| EngineError::Database(format!("Read error: {e}")))?
+                    .to_vec();
+            }
+            Some("filename") => stored = Some(read_text(field.text().await)?),
+            Some("split") => split = Some(read_text(field.text().await)?),
+            _ => {}
+        }
+    }
+
+    let docs_dir = engine.documents_path().to_path_buf();
+    let uploaded = !file_bytes.is_empty();
+    let (filename, split) = if uploaded {
+        let (name, split) = validate_publication_upload(&filename, split.as_deref())?;
+        std::fs::create_dir_all(&docs_dir)
+            .map_err(|e| EngineError::Database(format!("Failed to create docs dir: {e}")))?;
+        std::fs::write(docs_dir.join(&name), &file_bytes)
+            .map_err(|e| EngineError::Database(format!("Failed to save file: {e}")))?;
+        (name, split)
+    } else if let Some(stored) = stored {
+        let (name, split) = validate_publication_upload(&stored, split.as_deref())?;
+        file_bytes = std::fs::read(docs_dir.join(&name))
+            .map_err(|_| EngineError::NotFound(format!("No document named {name}")))?;
+        (name, split)
+    } else {
+        return Err(EngineError::InvalidFilter("No file uploaded".into()));
+    };
+
+    let is_epub = document_ext(&filename) == "epub";
+    let opts = crate::epub_import::ImportOptions { split };
+    let name = filename.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if is_epub {
+            crate::epub_import::import_epub(&file_bytes, &opts)
+        } else {
+            crate::document::parse_document(&name, &file_bytes)
+                .map(|doc| crate::document::to_publication(&doc))
+        }
+    })
+    .await
+    .map_err(|e| {
+        if e.is_panic() {
+            EngineError::Other(format!("Import failed (converter panicked): {filename}"))
+        } else {
+            EngineError::Other(format!("Import was cancelled: {e}"))
+        }
+    })??;
+
+    // A new file joins the semantic index of documents.
+    if uploaded && engine.embedding_index().is_some() {
+        let eng = engine.clone();
+        tokio::spawn(async move {
+            if let Err(e) = eng.sync_doc_embeddings().await {
+                debug!("Background doc embedding sync after import: {}", e);
+            }
+        });
+    }
+
+    Ok(Json(result))
+}
+
+/// DELETE /api/v1/documents/:name — remove a file from the documents folder
+/// and drop its pages from the semantic index. Anything already opened in the
+/// composer (or signed from it) is untouched.
+pub async fn delete_document_handler(
+    State(engine): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, EngineError> {
+    let name = document_basename(&name)?;
+    let removed_vectors = engine.delete_document(&name).await?;
+    Ok(Json(json!({ "deleted": name, "removed_vectors": removed_vectors })))
+}
+
+#[cfg(test)]
+mod import_publication_tests {
+    use super::validate_publication_upload;
+    use crate::epub_import::SplitDepth;
+
+    #[test]
+    fn accepts_epub_any_case_and_parses_split() {
+        let (name, split) = validate_publication_upload("Book.EPUB", Some("chapters")).unwrap();
+        assert_eq!(name, "Book.EPUB");
+        assert_eq!(split, SplitDepth::Chapters);
+        let (_, split) = validate_publication_upload("b.epub", Some("parts")).unwrap();
+        assert_eq!(split, SplitDepth::Parts);
+        let (_, split) = validate_publication_upload("b.epub", None).unwrap();
+        assert_eq!(split, SplitDepth::Auto);
+        let (_, split) = validate_publication_upload("b.epub", Some("bogus")).unwrap();
+        assert_eq!(split, SplitDepth::Auto);
+    }
+
+    #[test]
+    fn accepts_every_parseable_format() {
+        for name in ["paper.PDF", "notes.md", "a.docx", "b.org", "c.adoc", "d.txt"] {
+            assert!(validate_publication_upload(name, None).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn refuses_other_extensions() {
+        for name in ["book", "book.epub.zip", "epub", "", "x.exe"] {
+            assert!(
+                validate_publication_upload(name, None).is_err(),
+                "{name} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_directory_parts() {
+        let (name, _) = validate_publication_upload("../../etc/x.epub", None).unwrap();
+        assert_eq!(name, "x.epub");
+        let (name, _) = validate_publication_upload("C:\\books\\y.epub", None).unwrap();
+        assert_eq!(name, "y.epub");
+        assert!(validate_publication_upload("dir/..", None).is_err());
+    }
+}
+
 // ============================================================================
 // Profile API Endpoint
 // ============================================================================
@@ -3304,6 +3563,21 @@ pub struct FetchKillRequest {
     pub id: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PublishCancelRequest {
+    pub operation_id: String,
+}
+
+/// POST /api/v1/network/publish-cancel {operation_id} — stop an in-flight
+/// publish / broadcast. Sends still queued are dropped; events a relay
+/// already accepted stay on it.
+pub async fn network_publish_cancel_handler(
+    State(engine): State<AppState>,
+    Json(req): Json<PublishCancelRequest>,
+) -> Json<Value> {
+    Json(json!({ "cancelled": engine.network().cancel_publish(&req.operation_id) }))
+}
+
 /// POST /api/v1/network/fetch-kill
 ///
 /// Cancel in-flight relay fetches. The cancellation token is selected against
@@ -3397,6 +3671,39 @@ pub async fn reset_mode_choice_handler(
     }
 
     Ok(Json(json!({ "mode_chosen": false })))
+}
+
+/// GET /api/v1/store/events — the local store's change stream (SSE): an
+/// `ingested` handle per event that lands in nostrdb, a `request` handle per
+/// annotation-request change. The reader re-reads a root when a handle
+/// names it. Nothing here reaches a relay.
+pub async fn store_events_handler(State(engine): State<AppState>) -> axum::response::Response {
+    use axum::response::sse::{Event as SseHttpEvent, KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    use futures::stream::StreamExt;
+    use tokio::sync::broadcast::error::RecvError;
+
+    let rx = engine.subscribe_store_events();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let payload = serde_json::to_string(&ev).unwrap_or_default();
+                    return Some((Ok::<SseHttpEvent, std::convert::Infallible>(SseHttpEvent::default().data(payload)), rx));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    let mut resp = Sse::new(stream.boxed())
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp
 }
 
 /// GET /api/v1/network/fetch-events
@@ -3988,6 +4295,9 @@ pub async fn relay_config_handler(State(engine): State<AppState>) -> Json<Value>
         "fetch": { "urls": rc.fetch.urls, "kinds": rc.fetch.kinds },
         "broadcast": { "urls": rc.broadcast.urls, "kinds": rc.broadcast.kinds },
         "auth": { "urls": rc.auth.urls, "kinds": rc.auth.kinds },
+        // Bulk-trusted relays: a >50-event send to only these skips the
+        // "are you sure" (set name `bulk` in /config/update).
+        "bulk": { "urls": rc.bulk },
         // Search relays — a per-relay flag like the sets above (set
         // name `search` in /config/update add_relay / remove_relay).
         "search": { "urls": rc.search },
@@ -4463,6 +4773,11 @@ pub struct DiscussionsListResponse {
     /// `threaded` was set on an *event-id* query (no address to group by).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<crate::discussions::ThreadNode>,
+    /// Per kind-9802 id: the section it renders in and whether it was made on
+    /// an old version (`discussions::place_highlights`). Address queries only.
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub highlight_placement:
+        std::collections::HashMap<String, crate::discussions::HighlightPlacement>,
 }
 
 /// A bare 32-byte event id: exactly 64 hex chars.
@@ -4699,6 +5014,7 @@ pub async fn discussions_list_handler(
             refreshed_at: now,
             threads_by_address: std::collections::HashMap::new(),
             threads: vec![],
+            highlight_placement: std::collections::HashMap::new(),
         }));
     }
 
@@ -5036,6 +5352,22 @@ pub async fn discussions_list_handler(
         (std::collections::HashMap::new(), Vec::new())
     };
 
+    let highlight_placement = if addresses.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let ndb = engine.ndb();
+        crate::discussions::place_highlights(&events, &addresses, |coord| {
+            let mut it = coord.splitn(3, ':');
+            let kind = it.next()?.parse::<u64>().ok()?;
+            let (pk, d) = (it.next()?, it.next()?);
+            let ev = crate::query::query_addressable(ndb, kind, pk, d).ok()??;
+            Some((
+                ev.get("id")?.as_str()?.to_string(),
+                ev.get("content")?.as_str().unwrap_or("").to_string(),
+            ))
+        })
+    };
+
     if let Some(op) = op {
         op.complete(events.len());
     }
@@ -5046,6 +5378,7 @@ pub async fn discussions_list_handler(
         refreshed_at: now,
         threads_by_address,
         threads,
+        highlight_placement,
     }))
 }
 
@@ -5185,7 +5518,7 @@ pub struct DiscussionPublishResponse {
     pub broadcast: BroadcastResponse,
 }
 
-fn unix_now_i64() -> i64 {
+pub(crate) fn unix_now_i64() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -5735,7 +6068,8 @@ pub struct HighlightsAttachedRequest {
 }
 
 /// POST /api/v1/highlights/attached — what hangs off each highlight: its
-/// author's annotation (a kind-30041 anchored to it, the "why", for
+/// author's annotation (`annotation`; every annotation by anyone in
+/// `annotations`, the author's first) (a kind-30041 anchored to it, the "why", for
 /// knowledge-base clients) and the kind-1111 comments on it (social,
 /// threaded engine-side). Keyed by highlight id.
 pub async fn highlights_attached_handler(
@@ -5780,6 +6114,10 @@ pub async fn highlights_attached_handler(
             .and_then(|h| h.get("pubkey").and_then(Value::as_str))
             .unwrap_or("");
         let annotation = crate::discussions::annotation_for(id, author, &events).cloned();
+        let annotations: Vec<Value> = crate::discussions::annotations_for(id, author, &events)
+            .into_iter()
+            .cloned()
+            .collect();
         let comments: Vec<Value> = events
             .iter()
             .filter(|e| e.get("kind").and_then(Value::as_u64) == Some(1111))
@@ -5791,6 +6129,7 @@ pub async fn highlights_attached_handler(
             id.clone(),
             json!({
                 "annotation": annotation,
+                "annotations": annotations,
                 "comments": crate::discussions::build_thread(&comments),
                 "comment_count": count,
             }),
@@ -6658,7 +6997,7 @@ fn map_assistant_sign_error(e: crate::signing::SigningError) -> EngineError {
 /// Who signs a publish: the user's active source (the controller) or the
 /// assistant's in-process key. Returns the pubkey the templates must carry
 /// and the signer.
-async fn resolve_publish_signer(
+pub(crate) async fn resolve_publish_signer(
     engine: &AppState,
     signing: &crate::signing::SigningController,
     sign_as: SignAs,
@@ -6738,7 +7077,7 @@ pub struct BroadcastResult {
 
 /// Map a signing error from the publish path to its HTTP error. Shared by
 /// both publish handlers so they can't drift on identity semantics.
-fn map_publish_sign_error(e: crate::signing::SigningError) -> EngineError {
+pub(crate) fn map_publish_sign_error(e: crate::signing::SigningError) -> EngineError {
     match e {
         crate::signing::SigningError::Locked => {
             EngineError::Locked("Identity is locked — unlock with password first".into())
@@ -6751,7 +7090,7 @@ fn map_publish_sign_error(e: crate::signing::SigningError) -> EngineError {
 }
 
 /// Resolve the active signing pubkey, or the standard "no identity" 401.
-async fn require_active_pubkey(
+pub(crate) async fn require_active_pubkey(
     signing: &crate::signing::SigningController,
 ) -> Result<String, EngineError> {
     signing.active_pubkey().await.ok_or_else(|| {
@@ -7998,6 +8337,9 @@ pub async fn embed_status_handler(
         // WITHOUT first downloading the model (~90 MB). Gates the UI's
         // download notice.
         "model_ready": index.model_ready(),
+        // On-disk cost, so the delete actions can say what they free.
+        "model_bytes": index.model_bytes(),
+        "index_bytes": index.index_bytes(),
         "embed_kinds": embed_kinds,
         "available_kinds": available_kinds,
         "auto_embed": engine.auto_embed(),
@@ -8034,6 +8376,31 @@ pub async fn embed_prefetch_handler(
 ) -> Result<Json<Value>, EngineError> {
     engine.prefetch_embedding_model().await?;
     embed_status_handler(State(engine)).await
+}
+
+/// POST /api/v1/embed/delete-index — delete the vector index (memory + the
+/// `vectors.idx`/`vectors.map` files). Returns the refreshed status plus
+/// `freed_bytes`.
+pub async fn embed_delete_index_handler(
+    State(engine): State<AppState>,
+) -> Result<Json<Value>, EngineError> {
+    let freed = engine.delete_embedding_index().await?;
+    with_freed(embed_status_handler(State(engine)).await?, freed)
+}
+
+/// POST /api/v1/embed/delete-model — unload the ONNX model and delete its
+/// downloaded files. Returns the refreshed status (`model_ready: false`) plus
+/// `freed_bytes`.
+pub async fn embed_delete_model_handler(
+    State(engine): State<AppState>,
+) -> Result<Json<Value>, EngineError> {
+    let freed = engine.delete_embedding_model().await?;
+    with_freed(embed_status_handler(State(engine)).await?, freed)
+}
+
+fn with_freed(Json(mut status): Json<Value>, freed: u64) -> Result<Json<Value>, EngineError> {
+    status["freed_bytes"] = json!(freed);
+    Ok(Json(status))
 }
 
 /// Body for `POST /api/v1/embed/config`. Both fields are optional so the UI
@@ -8871,6 +9238,13 @@ fn persist_ai_config(
             .map(|n| toml::Value::String(n.clone()))
             .collect();
         ai_tbl.insert("enabled_tools".into(), toml::Value::Array(arr));
+        // Remember which tools this allowlist was chosen against, so a tool
+        // added by a later build is not silently frozen out at boot.
+        let known: Vec<toml::Value> = crate::tools::catalog()
+            .iter()
+            .map(|t| toml::Value::String(t.name.to_string()))
+            .collect();
+        ai_tbl.insert("known_tools".into(), toml::Value::Array(known));
     }
     doc.insert("ai".into(), toml::Value::Table(ai_tbl));
     std::fs::write(
@@ -10580,6 +10954,951 @@ mod chat_api_tests {
         assert_eq!(stored["kind"], 30040);
     }
 
+    /// Insertions end to end: the assistant attaches a note after a section
+    /// of its own publication, the `#A` pass finds it with its anchor, the
+    /// owner's promotion is a new version (same `d`), a stranger's is a
+    /// derivative (`p` + `E`). Local store only — no relays.
+    #[tokio::test]
+    async fn test_insertion_propose_load_and_promote() {
+        use crate::identity::{encode_nsec, IdentitySession};
+        use crate::publication::insertion::{index_children, InsertionAnchor, Placement};
+        const USER_SEC: &str = "0000000000000000000000000000000000000000000000000000000000000005";
+        const ASST_SEC: &str = "0000000000000000000000000000000000000000000000000000000000000006";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::engine::Engine::new(dir.path()).unwrap();
+        let user = Arc::new(Mutex::new(IdentitySession::new()));
+        let user_pk = user
+            .lock()
+            .unwrap()
+            .login_nsec(&encode_nsec(USER_SEC).unwrap())
+            .unwrap();
+        let asst = Arc::new(Mutex::new(IdentitySession::new()));
+        let asst_pk = asst
+            .lock()
+            .unwrap()
+            .login_nsec(&encode_nsec(ASST_SEC).unwrap())
+            .unwrap();
+        engine.set_user_session(user.clone());
+        engine.set_assistant_session(asst.clone());
+        engine.set_assistant_signing(crate::signing::SigningController::new(asst));
+        let engine = Arc::new(engine);
+        std::mem::forget(dir);
+        let cx = crate::tools::ToolCx {
+            engine: engine.clone(),
+            chat: Arc::new(Mutex::new(ChatState::new())),
+        };
+
+        // A two-section publication authored by the assistant.
+        let saved = crate::tools::dispatch(
+            &cx,
+            "save_draft",
+            json!({ "title": "Fables", "sections": [
+                { "title": "The Farmer and the Snake", "content": "one" },
+                { "title": "The Wolf and the Crane", "content": "two" }
+            ] }),
+        )
+        .await
+        .unwrap();
+        let out = crate::tools::dispatch(
+            &cx,
+            "sign_draft",
+            json!({ "draft_id": saved["draft_id"] }),
+        )
+        .await
+        .unwrap();
+        let index = crate::query::query_by_id(engine.ndb(), out["publication_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let root = crate::publication::insertion::event_coordinate(&index).unwrap();
+        let children = index_children(&index);
+        assert_eq!(children.len(), 2);
+        let first = children[0].clone();
+
+        // Attach a note after §1, as the assistant.
+        let prop = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "parent": first, "placement": "after",
+                    "title": "A modern reading", "content": "The fable is narrower…",
+                    "format": "org", "context": "I am rightly served" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prop["signed_as"], "assistant");
+        assert_eq!(prop["ingested"], true);
+        let ins_coord = prop["coordinate"].as_str().unwrap().to_string();
+        let stored = crate::query::query_by_id(engine.ndb(), prop["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored["kind"], 30041);
+        assert_eq!(stored["pubkey"], asst_pk);
+        let anchor = InsertionAnchor::from_event(&stored).expect("anchor tags");
+        assert_eq!(anchor.root, root);
+        assert_eq!(anchor.parent, first);
+        assert_eq!(anchor.placement, Placement::After);
+        assert!(anchor.parent_event_id.is_some(), "pinned from the local store");
+        let tags = crate::publication::insertion::event_tags(&stored);
+        assert!(tags.iter().any(|t| t[0] == "format" && t[1] == "org"));
+        assert!(tags.iter().any(|t| t[0] == "context"));
+        assert!(tags.iter().any(|t| t[0] == "K" && t[1] == "30040"));
+        assert!(tags.iter().any(|t| t[0] == "k" && t[1] == "30041"));
+
+        // A bad placement is refused before anything is signed.
+        let bad = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "placement": "sideways", "title": "x", "content": "y" }),
+        )
+        .await;
+        assert!(bad.is_err());
+
+        // The #A pass finds it — nostrdb tag filter on `A`, anchor attached.
+        let listed = crate::tools::dispatch(
+            &cx,
+            "list_insertions",
+            json!({ "root": root, "policy": "local_only" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["insertions"][0]["coordinate"], ins_coord);
+        assert_eq!(listed["insertions"][0]["parent"], first);
+        assert_eq!(listed["insertions"][0]["placement"], "after");
+        assert_eq!(listed["query"], format!("A:{root} k:30040 k:30041"));
+        // The table's load: counts see the whole root even when the author
+        // filter would hide everything; `insertions` is narrowed after.
+        let counted = insertions::load_insertions(
+            &engine,
+            serde_json::from_value(json!({
+                "root": root, "policy": "local_only", "authors": [user_pk], "counts": true
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let counts = counted.counts.as_ref().expect("counts requested");
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.by_author.len(), 1);
+        assert_eq!(counts.by_author[0].value, asst_pk);
+        assert_eq!(counts.by_author[0].count, 1);
+        assert_eq!(counts.by_parent.len(), 1);
+        assert_eq!(counts.by_parent[0].value, first);
+        assert!(counted.insertions.is_empty(), "the filter still applies to the rows");
+        assert_eq!(counted.query, format!("A:{root} k:30040 k:30041 by:{user_pk}"));
+        // Author filter excludes the user.
+        let none = crate::tools::dispatch(
+            &cx,
+            "list_insertions",
+            json!({ "root": root, "policy": "local_only", "authors": [user_pk] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(none["count"], 0);
+
+        // Stranger promotion (the user): a derivative with p + E — computed
+        // against the original index, before the owner republishes it.
+        let req = insertions::ForkRequest {
+            index: root.clone(),
+            insertion: ins_coord.clone(),
+            slot: None,
+            sign_as: Some(SignAs::User),
+            broadcast: false,
+            relays: None,
+            policy: None,
+        };
+        let fork = insertions::fork_template(&engine, &req, &user_pk).await.unwrap();
+        assert!(fork.derivative);
+        assert_ne!(fork.d_tag, root.rsplit(':').next().unwrap());
+        assert!(fork.event.tags.iter().any(|t| t[0] == "p" && t[1] == asst_pk));
+        assert!(fork.event.tags.iter().any(|t| t[0] == "E" && t[3] == asst_pk));
+        assert_eq!(fork.copied_tags, crate::publication::insertion::event_tags(&index).len());
+
+        // Owner promotion: same d, spliced right after §1.
+        let promoted = crate::tools::dispatch(
+            &cx,
+            "promote_insertion",
+            json!({ "index": root, "insertion": ins_coord }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(promoted["derivative"], false);
+        assert_eq!(promoted["slot"], 1);
+        assert_eq!(promoted["coordinate"], root, "a new version of the same index");
+        let new_index = crate::query::query_by_id(engine.ndb(), promoted["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            index_children(&new_index),
+            vec![first.clone(), ins_coord.clone(), children[1].clone()]
+        );
+
+        // A note in reply (the ledger's "note in reply ▸"): `reply_to` names
+        // the note it answers → a NIP-18 `q` tag; the load pass resolves it
+        // back to `reply_to`, and `replies: true` counts kind-1111 comments
+        // threaded under each annotation.
+        let reply = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "parent": first, "title": "Re: A modern reading",
+                    "content": "The point stands, but it is about the domain.",
+                    "reply_to": ins_coord }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["reply_to"], ins_coord);
+        let reply_ev = crate::query::query_by_id(engine.ndb(), reply["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let rtags = crate::publication::insertion::event_tags(&reply_ev);
+        let q = rtags.iter().find(|t| t[0] == "q").expect("a q tag");
+        assert_eq!(q[1], ins_coord);
+        assert_eq!(q[3], asst_pk, "the q row carries the replied note's pubkey");
+        // A reply_to outside this publication is refused before signing.
+        let foreign = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "parent": first, "title": "x", "content": "y",
+                    "reply_to": format!("30041:{asst_pk}:not-here") }),
+        )
+        .await;
+        assert!(foreign.is_err(), "a reply must stay inside the publication it answers");
+        let reply_coord = reply["coordinate"].as_str().unwrap().to_string();
+        // One kind-1111 comment threaded under the original note.
+        let comment = crate::tools::dispatch(
+            &cx,
+            "list_insertions",
+            json!({ "root": root, "policy": "local_only" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(comment["count"], 2);
+        let signed_comment = {
+            use crate::signing::Signer as _;
+            let t = crate::signing::EventTemplate {
+                kind: 1111,
+                content: "agreed".into(),
+                tags: vec![
+                    vec!["A".into(), ins_coord.clone()],
+                    vec!["K".into(), "30041".into()],
+                    vec!["P".into(), asst_pk.clone()],
+                    vec!["a".into(), ins_coord.clone()],
+                    vec!["k".into(), "30041".into()],
+                    vec!["p".into(), asst_pk.clone()],
+                ],
+                created_at: super::unix_now_i64(),
+                pubkey: Some(user_pk.clone()),
+            };
+            crate::signing::InProcessSigner::new(user_pk.clone(), USER_SEC.to_string())
+                .sign(t)
+                .await
+                .unwrap()
+        };
+        engine.ingest_event(&signed_comment.to_string()).unwrap();
+        let loaded = insertions::load_insertions(
+            &engine,
+            serde_json::from_value(json!({ "root": root, "policy": "local_only", "replies": true })).unwrap(),
+        )
+        .await
+        .unwrap();
+        let reply_row = loaded.insertions.iter().find(|i| i.coordinate == reply_coord).expect("the reply row");
+        assert_eq!(reply_row.reply_to.as_deref(), Some(ins_coord.as_str()));
+        let orig_row = loaded.insertions.iter().find(|i| i.coordinate == ins_coord).unwrap();
+        assert_eq!(orig_row.reply_to, None);
+        let replies = loaded.replies.as_ref().expect("replies requested");
+        assert_eq!(replies.get(&ins_coord), Some(&1));
+        assert_eq!(replies.get(&reply_coord), None);
+    }
+
+    /// Definitions and the glossary (plan Phase 5c step 2): the assistant
+    /// owns a publication, writes two definitions with `role: definition`,
+    /// the load pass tags them `definition` with their term; promoting one
+    /// writes the glossary bundle + a new index version (same d, `a →
+    /// glossary` appended); the load pass then says `promoted` with the
+    /// glossary coordinate; removing it empties the bundle and drops the `a`.
+    #[tokio::test]
+    async fn test_definitions_and_per_event_glossary_promotion() {
+        use crate::identity::{encode_nsec, IdentitySession};
+        use crate::publication::insertion::{index_children, is_glossary};
+        const USER_SEC: &str = "0000000000000000000000000000000000000000000000000000000000000009";
+        const ASST_SEC: &str = "000000000000000000000000000000000000000000000000000000000000000a";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::engine::Engine::new(dir.path()).unwrap();
+        let user = Arc::new(Mutex::new(IdentitySession::new()));
+        let user_pk = user.lock().unwrap().login_nsec(&encode_nsec(USER_SEC).unwrap()).unwrap();
+        let asst = Arc::new(Mutex::new(IdentitySession::new()));
+        let asst_pk = asst.lock().unwrap().login_nsec(&encode_nsec(ASST_SEC).unwrap()).unwrap();
+        engine.set_user_session(user.clone());
+        engine.set_assistant_session(asst.clone());
+        engine.set_assistant_signing(crate::signing::SigningController::new(asst));
+        let engine = Arc::new(engine);
+        std::mem::forget(dir);
+        let cx = crate::tools::ToolCx { engine: engine.clone(), chat: Arc::new(Mutex::new(ChatState::new())) };
+
+        let saved = crate::tools::dispatch(&cx, "save_draft", json!({ "title": "On Method", "sections": [
+            { "title": "Against method", "content": "epistemological anarchism …" }
+        ] })).await.unwrap();
+        let out = crate::tools::dispatch(&cx, "sign_draft", json!({ "draft_id": saved["draft_id"] })).await.unwrap();
+        let index = crate::query::query_by_id(engine.ndb(), out["publication_id"].as_str().unwrap()).unwrap().unwrap();
+        let root = crate::publication::insertion::event_coordinate(&index).unwrap();
+        let sec = index_children(&index)[0].clone();
+
+        // Two definitions, role: definition → t: definition, T from the title.
+        let mut coords = Vec::new();
+        for term in ["epistemological anarchism", "incommensurability"] {
+            let d = crate::tools::dispatch(&cx, "propose_insertion", json!({
+                "root": root, "parent": sec, "role": "definition", "title": term,
+                "content": format!("{term}, as used here …")
+            })).await.unwrap();
+            assert_eq!(d["role"], "definition");
+            let ev = crate::query::query_by_id(engine.ndb(), d["id"].as_str().unwrap()).unwrap().unwrap();
+            let tags = crate::publication::insertion::event_tags(&ev);
+            assert!(tags.iter().any(|t| t[0] == "t" && t[1] == "definition"));
+            assert!(tags.iter().any(|t| t[0] == "T"));
+            coords.push(d["coordinate"].as_str().unwrap().to_string());
+        }
+        // A bad role never signs.
+        assert!(crate::tools::dispatch(&cx, "propose_insertion", json!({
+            "root": root, "role": "gloss", "title": "x", "content": "y" })).await.is_err());
+
+        let load = |engine: Arc<crate::engine::Engine>, root: String| async move {
+            insertions::load_insertions(&engine, serde_json::from_value(json!({ "root": root, "policy": "local_only" })).unwrap()).await.unwrap()
+        };
+        let l = load(engine.clone(), root.clone()).await;
+        let defs: Vec<&insertions::LoadedInsertion> = l.insertions.iter().filter(|i| i.role == insertions::InsertionRole::Definition).collect();
+        assert_eq!(defs.len(), 2);
+        assert!(defs.iter().all(|d| !d.promoted && d.glossary.is_none()));
+        assert!(defs.iter().any(|d| d.term.as_deref() == Some("incommensurability")));
+        let c = insertions::insertion_counts(&l.insertions);
+        assert_eq!(c.total, 2, "definitions count as notes");
+
+        // Promote one, as the assistant (the index owner): glossary + index.
+        let req = insertions::GlossaryRequest { root: root.clone(), add: vec![coords[0].clone()], ..Default::default() };
+        let pv = insertions::glossary_templates(&engine, &req, &asst_pk).await.unwrap();
+        assert!(pv.owner);
+        assert!(pv.previous.is_empty());
+        assert_eq!(pv.promoted, vec![coords[0].clone()]);
+        assert_eq!(pv.glossary_coordinate, format!("30040:{asst_pk}:{}-glossary", root.rsplit(':').next().unwrap()));
+        let ix = pv.index.clone().expect("the owner's index changes");
+        assert_eq!(ix.tags.iter().filter(|t| t[0] == "a").count(), 2);
+        assert_eq!(ix.tags.iter().filter(|t| t[0] == "a").last().unwrap()[1], pv.glossary_coordinate, "appendix slot");
+        // A stranger only gets the glossary.
+        let pv_user = insertions::glossary_templates(&engine, &req, &user_pk).await.unwrap();
+        assert!(!pv_user.owner && pv_user.index.is_none() && pv_user.note.is_some());
+        // A non-definition (the section itself) is refused.
+        let bad = insertions::GlossaryRequest { root: root.clone(), add: vec![sec.clone()], ..Default::default() };
+        assert!(insertions::glossary_templates(&engine, &bad, &asst_pk).await.is_err());
+
+        // Sign + store as the owner (what the publish handler does).
+        let signer = engine.assistant_signing().unwrap();
+        let mut gt = pv.glossary; gt.pubkey = Some(asst_pk.clone());
+        let glossary = signer.sign(gt).await.unwrap();
+        let mut it = ix; it.pubkey = Some(asst_pk.clone());
+        let new_index = signer.sign(it).await.unwrap();
+        let _ = finalize_publish(&engine, Some(new_index.clone()), vec![glossary.clone()], false, None, true).await.unwrap();
+        assert!(is_glossary(&glossary));
+        assert_eq!(index_children(&glossary), vec![coords[0].clone()]);
+
+        let l2 = load(engine.clone(), root.clone()).await;
+        let d0 = l2.insertions.iter().find(|i| i.coordinate == coords[0]).unwrap();
+        assert!(d0.promoted);
+        assert_eq!(d0.glossary.as_deref(), Some(pv.glossary_coordinate.as_str()));
+        let d1 = l2.insertions.iter().find(|i| i.coordinate == coords[1]).unwrap();
+        assert!(!d1.promoted);
+        assert!(l2.insertions.iter().any(|i| i.role == insertions::InsertionRole::Bundle && i.coordinate == pv.glossary_coordinate));
+
+        // Remove it: the base is the stored bundle; the glossary empties and
+        // the index drops its `a`.
+        let req2 = insertions::GlossaryRequest { root: root.clone(), remove: vec![coords[0].clone()], ..Default::default() };
+        let pv2 = insertions::glossary_templates(&engine, &req2, &asst_pk).await.unwrap();
+        assert_eq!(pv2.previous, vec![coords[0].clone()]);
+        assert!(pv2.promoted.is_empty());
+        assert!(!pv2.glossary.tags.iter().any(|t| t[0] == "a"));
+        let ix2 = pv2.index.expect("the a → glossary goes");
+        assert!(!ix2.tags.iter().any(|t| t[0] == "a" && t[1] == pv.glossary_coordinate));
+        assert_eq!(ix2.tags.iter().filter(|t| t[0] == "a").count(), 1);
+    }
+
+    /// Relink (plan Phase 5c step 3): the owner's sections get new versions
+    /// under the same `d` whose first occurrence of each defined term is a
+    /// `{{ref:<definition>|term}}`, with one `a` per definition; a section
+    /// with no occurrence is untouched; a stranger sees the diff but may not
+    /// publish; a second relink is a no-op because refs are protected spans.
+    #[tokio::test]
+    async fn test_relink_own_publication_to_definitions() {
+        use crate::identity::{encode_nsec, IdentitySession};
+        use crate::publication::insertion::{event_tags, index_children};
+        const USER_SEC: &str = "000000000000000000000000000000000000000000000000000000000000000b";
+        const ASST_SEC: &str = "000000000000000000000000000000000000000000000000000000000000000c";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::engine::Engine::new(dir.path()).unwrap();
+        let user = Arc::new(Mutex::new(IdentitySession::new()));
+        let user_pk = user.lock().unwrap().login_nsec(&encode_nsec(USER_SEC).unwrap()).unwrap();
+        let asst = Arc::new(Mutex::new(IdentitySession::new()));
+        let asst_pk = asst.lock().unwrap().login_nsec(&encode_nsec(ASST_SEC).unwrap()).unwrap();
+        engine.set_user_session(user.clone());
+        engine.set_assistant_session(asst.clone());
+        engine.set_assistant_signing(crate::signing::SigningController::new(asst));
+        let engine = Arc::new(engine);
+        std::mem::forget(dir);
+        let cx = crate::tools::ToolCx { engine: engine.clone(), chat: Arc::new(Mutex::new(ChatState::new())) };
+
+        // The assistant owns a two-section index; only §2 uses the terms.
+        let saved = crate::tools::dispatch(&cx, "save_draft", json!({ "title": "On Method", "sections": [
+            { "title": "The consistency condition", "content": "A new theory must agree with the theories already accepted." },
+            { "title": "Against method", "content": "What the textbook calls epistemological anarchism is only the record.\n\nTheir incommensurability is not a failure of care; incommensurability again." }
+        ] })).await.unwrap();
+        let out = crate::tools::dispatch(&cx, "sign_draft", json!({ "draft_id": saved["draft_id"] })).await.unwrap();
+        let index = crate::query::query_by_id(engine.ndb(), out["publication_id"].as_str().unwrap()).unwrap().unwrap();
+        let root = crate::publication::insertion::event_coordinate(&index).unwrap();
+        let children = index_children(&index);
+        let (s1, s2) = (children[0].clone(), children[1].clone());
+
+        let mut coords = Vec::new();
+        for term in ["epistemological anarchism", "incommensurability"] {
+            let d = crate::tools::dispatch(&cx, "propose_insertion", json!({
+                "root": root, "parent": s2, "role": "definition", "title": term, "content": format!("{term}, as used here.")
+            })).await.unwrap();
+            coords.push(d["coordinate"].as_str().unwrap().to_string());
+        }
+
+        // Preview as the owner: §2 changes with two hunks, §1 is unchanged.
+        let req = insertions::RelinkRequest { root: root.clone(), ..Default::default() };
+        let pv = insertions::relink_templates(&engine, &req, &asst_pk).await.unwrap();
+        assert!(pv.owner);
+        assert_eq!(pv.definitions.len(), 2, "defaults to every local definition on the root");
+        assert_eq!(pv.hunk_count, 2);
+        assert_eq!(pv.sections.len(), 1);
+        assert_eq!(pv.unchanged, vec![s1.clone()]);
+        assert!(pv.skipped.is_empty());
+        let sec = &pv.sections[0];
+        assert_eq!(sec.coordinate, s2);
+        assert_eq!(sec.hunks.len(), 2);
+        assert!(sec.hunks[0].line_after.contains(&format!("{{{{ref:{}|epistemological anarchism}}}}", coords[0])));
+        assert_eq!(sec.template.content.matches("{{ref:").count(), 2);
+        assert_eq!(sec.tags_added.len(), 2);
+        assert!(sec.template.tags.iter().any(|t| t[0] == "d"), "same d");
+        // A stranger sees the same diff but is told it is not theirs.
+        let pv_user = insertions::relink_templates(&engine, &req, &user_pk).await.unwrap();
+        assert!(!pv_user.owner && pv_user.note.is_some() && pv_user.hunk_count == 2);
+        // Naming a non-definition is refused.
+        let bad = insertions::RelinkRequest { root: root.clone(), definitions: Some(vec![s1.clone()]), ..Default::default() };
+        assert!(insertions::relink_templates(&engine, &bad, &asst_pk).await.is_err());
+
+        // Sign + store as the owner (what the publish handler does).
+        let signer = engine.assistant_signing().unwrap();
+        let mut t = pv.sections.into_iter().next().unwrap().template;
+        t.pubkey = Some(asst_pk.clone());
+        let new_s2 = signer.sign(t).await.unwrap();
+        let _ = finalize_publish(&engine, None, vec![new_s2.clone()], false, None, true).await.unwrap();
+        let (_, pk, d) = crate::publication::insertion::coord_parts(&s2).unwrap();
+        let stored = engine.get_addressable(30041, pk, d, crate::engine::FetchPolicy::LocalOnly).await.unwrap().unwrap();
+        assert_eq!(stored["id"], new_s2["id"], "the new version is the newest");
+        let content = stored["content"].as_str().unwrap();
+        assert_eq!(content.matches("{{ref:").count(), 2);
+        assert!(content.contains("care; incommensurability again."), "only the first occurrence is linked");
+        let tags = event_tags(&stored);
+        for c in &coords {
+            assert!(tags.iter().any(|t| t[0] == "a" && &t[1] == c), "a → {c}");
+        }
+        assert!(tags.iter().any(|t| t[0] == "T" && t[1] == "against-method"));
+
+        // Idempotent: the refs are protected spans.
+        let pv2 = insertions::relink_templates(&engine, &req, &asst_pk).await.unwrap();
+        assert_eq!(pv2.hunk_count, 0);
+        assert!(pv2.sections.is_empty());
+        assert_eq!(pv2.unchanged.len(), 2);
+
+        // Glossary in the same call: the index gains a → glossary.
+        let req3 = insertions::RelinkRequest {
+            root: root.clone(),
+            glossary: Some(insertions::RelinkGlossaryEdit { add: vec![coords[1].clone()], remove: vec![] }),
+            ..Default::default()
+        };
+        let pv3 = insertions::relink_templates(&engine, &req3, &asst_pk).await.unwrap();
+        assert_eq!(pv3.promoted, vec![coords[1].clone()]);
+        assert!(pv3.glossary.is_some());
+        let ix = pv3.index.expect("owner's index changes");
+        assert_eq!(ix.tags.iter().filter(|t| t[0] == "a").last().unwrap()[1], pv3.glossary_coordinate.clone().unwrap());
+    }
+
+    /// A stranger's relink: the diff plus a derivative (index′ + sections′
+    /// under their key, `E`/`p` back-pointers) and a kind-818 to the owner
+    /// whose `source` is the signed index′; listed open for both sides; the
+    /// owner's `+` marks it merged; anyone else reacting is refused.
+    #[tokio::test]
+    async fn test_relink_foreign_publication_makes_a_derivative_and_an_818() {
+        use crate::identity::{encode_nsec, IdentitySession};
+        use crate::publication::insertion::{coord_parts, event_tags, index_children};
+        use crate::publication::merge_request::MergeStatus;
+        const USER_SEC: &str = "000000000000000000000000000000000000000000000000000000000000000d";
+        const ASST_SEC: &str = "000000000000000000000000000000000000000000000000000000000000000e";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::engine::Engine::new(dir.path()).unwrap();
+        let user = Arc::new(Mutex::new(IdentitySession::new()));
+        let user_pk = user.lock().unwrap().login_nsec(&encode_nsec(USER_SEC).unwrap()).unwrap();
+        let asst = Arc::new(Mutex::new(IdentitySession::new()));
+        let asst_pk = asst.lock().unwrap().login_nsec(&encode_nsec(ASST_SEC).unwrap()).unwrap();
+        engine.set_user_session(user.clone());
+        engine.set_assistant_session(asst.clone());
+        engine.set_assistant_signing(crate::signing::SigningController::new(asst));
+        let engine = Arc::new(engine);
+        std::mem::forget(dir);
+        let signing = crate::signing::SigningController::new(user);
+        let cx = crate::tools::ToolCx { engine: engine.clone(), chat: Arc::new(Mutex::new(ChatState::new())) };
+
+        // The assistant (A) owns the index; the user (B) is a stranger to it.
+        let saved = crate::tools::dispatch(&cx, "save_draft", json!({ "title": "On Method", "sections": [
+            { "title": "The consistency condition", "content": "A new theory must agree with the theories already accepted." },
+            { "title": "Against method", "content": "What the textbook calls epistemological anarchism is only the record.\n\nTheir incommensurability is not a failure of care." }
+        ] })).await.unwrap();
+        let out = crate::tools::dispatch(&cx, "sign_draft", json!({ "draft_id": saved["draft_id"] })).await.unwrap();
+        let index = crate::query::query_by_id(engine.ndb(), out["publication_id"].as_str().unwrap()).unwrap().unwrap();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        let root = crate::publication::insertion::event_coordinate(&index).unwrap();
+        let children = index_children(&index);
+        let (s1, s2) = (children[0].clone(), children[1].clone());
+        let mut coords = Vec::new();
+        for term in ["epistemological anarchism", "incommensurability"] {
+            let d = crate::tools::dispatch(&cx, "propose_insertion", json!({
+                "root": root, "parent": s2, "role": "definition", "title": term, "content": format!("{term}, as used here.")
+            })).await.unwrap();
+            coords.push(d["coordinate"].as_str().unwrap().to_string());
+        }
+
+        // Preview as B: the same diff, owner:false, and the derivative.
+        let req = insertions::RelinkRequest {
+            root: root.clone(),
+            glossary: Some(insertions::RelinkGlossaryEdit { add: vec![coords[0].clone()], remove: vec![] }),
+            ..Default::default()
+        };
+        let pv = insertions::relink_templates(&engine, &req, &user_pk).await.unwrap();
+        assert!(!pv.owner && pv.hunk_count == 2 && pv.sections.len() == 1);
+        assert!(pv.index.is_none(), "a stranger never gets a new version of the owner's index");
+        assert!(pv.glossary.is_some(), "the glossary is the stranger's own bundle for the original root");
+        let d = pv.derivative.as_ref().expect("derivative for a non-owner");
+        assert_eq!(d.sections.len(), 1);
+        let ds = &d.sections[0];
+        assert_eq!(ds.original, s2);
+        let (dk, dpk, dd) = coord_parts(&ds.coordinate).unwrap();
+        assert_eq!((dk, dpk), (30041, user_pk.as_str()));
+        assert!(ds.template.tags.iter().any(|t| t[0] == "d" && t[1] == dd), "minted d");
+        let s2_id = engine.get_addressable(30041, &asst_pk, coord_parts(&s2).unwrap().2, crate::engine::FetchPolicy::LocalOnly).await.unwrap().unwrap()["id"].as_str().unwrap().to_string();
+        assert!(ds.template.tags.iter().any(|t| t[0] == "E" && t[1] == s2_id), "E → the copied section version");
+        assert!(ds.template.tags.iter().any(|t| t[0] == "p" && t[1] == asst_pk), "p → its author");
+        assert_eq!(ds.template.content.matches("{{ref:").count(), 2, "the relinked content");
+        for c in &coords {
+            assert!(ds.template.tags.iter().any(|t| t[0] == "a" && &t[1] == c), "a → {c}");
+        }
+        assert!(ds.template.tags.iter().any(|t| t[0] == "T" && t[1] == "against-method"), "tags verbatim");
+        // index′: s1 kept, s2 → s2′, glossary appended, E → the original index
+        let ia: Vec<&Vec<String>> = d.index.tags.iter().filter(|t| t[0] == "a").collect();
+        assert_eq!(ia.len(), 3);
+        assert_eq!(ia[0][1], s1);
+        assert_eq!(ia[1][1], ds.coordinate);
+        assert_eq!(ia[2][1], pv.glossary_coordinate.clone().unwrap());
+        assert!(d.index.tags.iter().any(|t| t[0] == "E" && t[1] == index_id));
+        assert!(d.index_coordinate.starts_with(&format!("30040:{user_pk}:")));
+        // the 818: a original root · e base · e <placeholder> source · p A
+        let mt = &d.merge_request;
+        assert_eq!(mt.kind, 818);
+        assert!(mt.tags.iter().any(|t| t[0] == "a" && t[1] == root));
+        assert!(mt.tags.iter().any(|t| t[0] == "e" && t[1] == index_id && t.len() == 2), "base");
+        assert!(mt.tags.iter().any(|t| t[0] == "e" && t[1] == insertions::SOURCE_PLACEHOLDER && t.get(3).map(String::as_str) == Some("source")));
+        assert!(mt.tags.iter().any(|t| t[0] == "p" && t[1] == asst_pk));
+        assert_eq!(mt.content, "Relink 2 terms to their definitions; add a glossary (1)");
+        assert!(!d.destinations.deliverable, "nothing on the wire: no inbox, no provenance");
+        assert!(d.destinations.note.is_some());
+
+        // Publish as B (broadcast false): derivative + glossary + 818 land.
+        let (pubkey, signer) = resolve_publish_signer(&engine, &signing, SignAs::User).await.unwrap();
+        let pv = insertions::relink_templates(&engine, &req, &user_pk).await.unwrap();
+        let resp = insertions::relink_publish_derivative(&engine, &req, pv, pubkey, signer, SignAs::User).await.unwrap();
+        assert!(!resp.owner && resp.sections.is_empty() && resp.index.is_none());
+        let dr = resp.derivative.as_ref().unwrap();
+        let mr = resp.merge_request.as_ref().unwrap();
+        assert!(mr.destinations_used.is_empty());
+        let src = mr.event["tags"].as_array().unwrap().iter().find(|t| t[0] == "e" && t.get(3).map(|m| m == "source").unwrap_or(false)).unwrap();
+        assert_eq!(src[1], dr.index["id"], "source = the signed index′");
+        assert_eq!(dr.index["pubkey"], user_pk);
+        assert_eq!(dr.sections[0].event["pubkey"], user_pk);
+        assert!(resp.glossary.as_ref().unwrap()["pubkey"] == user_pk);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let stored_ix = engine.get_by_id(dr.index["id"].as_str().unwrap(), crate::engine::FetchPolicy::LocalOnly).await.unwrap();
+        assert!(stored_ix.is_some(), "index′ ingested");
+        let stored_mr = engine.get_by_id(&mr.id, crate::engine::FetchPolicy::LocalOnly).await.unwrap().unwrap();
+        assert_eq!(stored_mr["kind"], 818);
+        // the original is untouched: the owner's index is still the same version
+        let cur = engine.get_addressable(30040, &asst_pk, coord_parts(&root).unwrap().2, crate::engine::FetchPolicy::LocalOnly).await.unwrap().unwrap();
+        assert_eq!(cur["id"], index_id);
+
+        // Both sides list it open.
+        let mine = merge_requests::list(&engine, &user_pk, "requester", "open").await.unwrap();
+        assert_eq!(mine.requests.len(), 1);
+        assert_eq!(mine.requests[0].request.source.as_deref(), dr.index["id"].as_str());
+        let theirs = merge_requests::list(&engine, &asst_pk, "owner", "open").await.unwrap();
+        assert_eq!(theirs.requests.len(), 1);
+        assert_eq!(theirs.requests[0].role, "owner");
+
+        // B cannot answer their own ask; A can.
+        let refused = merge_requests::reaction_for(&engine, &mr.id, '+', None, &user_pk).await;
+        assert!(matches!(refused, Err(EngineError::Forbidden(_))), "{refused:?}");
+
+        // The review, seen by the owner: one replaced section whose hunks add
+        // the refs; the index diff pairs s2 with s2′ and adds the glossary;
+        // `next` is the OWNER's version — the owner's own d's, the owner's key.
+        use crate::publication::merge_request::DiffKind;
+        let rv = merge_requests::review(&engine, &mr.id, &asst_pk).await.unwrap();
+        assert_eq!(rv.role, "owner");
+        assert_eq!(rv.status, MergeStatus::Open);
+        assert_eq!(rv.base.base_id.as_deref(), Some(index_id.as_str()));
+        assert_eq!(rv.base.current_id, index_id);
+        assert!(!rv.base.moved_on && rv.note.is_none());
+        assert_eq!(rv.source.id, dr.index["id"]);
+        assert_eq!(rv.sections.len(), 1, "one replaced section");
+        let sec = &rv.sections[0];
+        assert_eq!(sec.original, s2);
+        assert_eq!(sec.derivative, dr.sections[0].coordinate);
+        assert!(sec.hunks.iter().flatten().any(|h| h.kind == DiffKind::Added && h.line.contains("{{ref:")), "{:?}", sec.hunks);
+        assert!(sec.hunks.iter().flatten().any(|h| h.kind == DiffKind::Removed));
+        assert_eq!(sec.tags_added.len(), 2, "both definition a-tags are new to the original");
+        assert!(sec.tags_removed.is_empty());
+        assert_eq!(sec.next.pubkey.as_deref(), Some(asst_pk.as_str()));
+        assert!(sec.next.tags.iter().any(|t| t[0] == "d" && t[1] == coord_parts(&s2).unwrap().2), "same d as the original");
+        assert_eq!(sec.next.content.matches("{{ref:").count(), 2);
+        assert!(sec.next.tags.iter().filter(|t| t[0] == "a").count() == 2);
+        let ix = rv.index.as_ref().expect("an index diff for a 30040 target");
+        assert_eq!(ix.diff.replaced.len(), 1);
+        assert_eq!((ix.diff.replaced[0].original.as_str(), ix.diff.replaced[0].derivative.as_str()), (s2.as_str(), dr.sections[0].coordinate.as_str()));
+        assert_eq!(ix.diff.added.len(), 1);
+        assert_eq!(ix.diff.added[0].coordinate, resp.glossary.as_ref().and_then(crate::publication::insertion::event_coordinate).unwrap());
+        assert!(ix.diff.removed.is_empty() && ix.diff.moved.is_empty());
+        assert_eq!(ix.diff.unchanged, vec![s1.clone()]);
+        assert!(ix.next.tags.iter().any(|t| t[0] == "d" && t[1] == coord_parts(&root).unwrap().2), "the owner's index, same d");
+        let next_a: Vec<&str> = ix.next.tags.iter().filter(|t| t[0] == "a").map(|t| t[1].as_str()).collect();
+        assert_eq!(next_a, vec![s1.as_str(), s2.as_str(), ix.diff.added[0].coordinate.as_str()], "replaced sections stay at their own coordinates; the glossary is appended");
+        assert_eq!(rv.definitions.len(), 2);
+        assert!(rv.definitions.iter().any(|d| d.coordinate == coords[0] && d.promoted_in_source));
+        assert!(rv.definitions.iter().any(|d| d.coordinate == coords[1] && !d.promoted_in_source));
+        // the requester may read it too; a stranger may not
+        assert_eq!(merge_requests::review(&engine, &mr.id, &user_pk).await.unwrap().role, "requester");
+        assert!(matches!(merge_requests::review(&engine, &mr.id, &"c".repeat(64)).await, Err(EngineError::Forbidden(_))));
+
+        // The reader's load pass shows the ask as a card under its target.
+        let loaded = insertions::load_insertions(&engine, serde_json::from_value(json!({ "root": root, "policy": "local_only", "counts": true })).unwrap()).await.unwrap();
+        let ask = loaded.insertions.iter().find(|i| i.role == insertions::InsertionRole::Ask).expect("an ask row");
+        assert_eq!(ask.anchor.parent, root);
+        let mrs = ask.merge_request.as_ref().unwrap();
+        assert_eq!((mrs.id.as_str(), mrs.status), (mr.id.as_str(), MergeStatus::Open));
+        assert_eq!(mrs.pubkey, user_pk);
+        let notes = loaded.insertions.iter().filter(|i| !matches!(i.role, insertions::InsertionRole::Ask | insertions::InsertionRole::Request)).count();
+        assert_eq!(loaded.counts.as_ref().unwrap().total, notes, "asks are not notes (2 definitions + B's glossary bundle)");
+        assert_eq!(notes, 3);
+
+        // Merging: the requester is refused; the owner signs their next
+        // versions under their own d's and the + follows.
+        let asst_signing = engine.assistant_signing().unwrap().clone();
+        assert!(matches!(merge_requests::merge(&engine, &signing, &mr.id, false, None, false).await, Err(EngineError::Forbidden(_))));
+        let merged = merge_requests::merge(&engine, &asst_signing, &mr.id, false, None, false).await.unwrap();
+        assert!(merged.merged && merged.status == MergeStatus::Merged);
+        assert_eq!(merged.sections.len(), 1);
+        assert_eq!(merged.sections[0].coordinate, s2, "the owner's own coordinate");
+        assert_eq!(merged.sections[0].event["pubkey"], asst_pk);
+        assert_eq!(merged.index.as_ref().unwrap()["pubkey"], asst_pk);
+        assert_eq!(merged.reaction["content"], "+");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let cur2 = engine.get_addressable(30040, &asst_pk, coord_parts(&root).unwrap().2, crate::engine::FetchPolicy::LocalOnly).await.unwrap().unwrap();
+        assert_ne!(cur2["id"], index_id, "the owner's index moved to the merged version");
+        assert!(index_children(&cur2).iter().any(|c| c == &ix.diff.added[0].coordinate), "glossary in the owner's index");
+        let s2_now = engine.get_addressable(30041, &asst_pk, coord_parts(&s2).unwrap().2, crate::engine::FetchPolicy::LocalOnly).await.unwrap().unwrap();
+        assert_eq!(s2_now["content"].as_str().unwrap().matches("{{ref:").count(), 2, "the owner's §2 carries the refs");
+        // Notifications: the owner's open acts are empty, the ask sits in
+        // `done`; the requester's `mine` row says merged.
+        let prefs = crate::notifications::Prefs::default();
+        let owner_n = notifications::list_notifications(&engine, &asst_pk, &prefs, "open").await.unwrap();
+        assert!(owner_n.acts.iter().all(|r| r.key != "818"), "no open 818 left");
+        assert_eq!(owner_n.done.len(), 1);
+        assert_eq!(owner_n.done[0].status.as_deref(), Some("merged"));
+        assert!(owner_n.done[0].verdict.is_some());
+        let owner_all = notifications::list_notifications(&engine, &asst_pk, &prefs, "all").await.unwrap();
+        assert!(owner_all.acts.iter().any(|r| r.key == "818" && r.status.as_deref() == Some("merged")) && owner_all.done.is_empty());
+        let mine_n = notifications::list_notifications(&engine, &user_pk, &prefs, "open").await.unwrap();
+        assert_eq!(mine_n.mine.len(), 1);
+        assert_eq!(mine_n.mine[0].status.as_deref(), Some("merged"));
+        assert!(mine_n.mine[0].summary.ends_with("— merged"));
+        assert!(mine_n.acts.iter().any(|r| r.key == "7-on-my-818" && r.status.as_deref() == Some("merged")), "the verdict reaches the requester as an act: {:?}", mine_n.acts.iter().map(|r| r.key.clone()).collect::<Vec<_>>());
+        let ask2 = insertions::load_insertions(&engine, serde_json::from_value(json!({ "root": root, "policy": "local_only" })).unwrap()).await.unwrap();
+        assert_eq!(ask2.insertions.iter().find(|i| i.role == insertions::InsertionRole::Ask).unwrap().merge_request.as_ref().unwrap().status, MergeStatus::Merged);
+
+        // A fresh 818 (hand-built by B on the owner's index) is declined with a reason.
+        let t2 = crate::publication::merge_request::template(&root, Some(cur2["id"].as_str().unwrap()), Some(dr.index["id"].as_str().unwrap()), &asst_pk, "again", &crate::publication::merge_request::MergeHints::default(), unix_now_i64() + 5).unwrap();
+        let (_, user_signer) = resolve_publish_signer(&engine, &signing, SignAs::User).await.unwrap();
+        let mut t2 = t2;
+        t2.pubkey = Some(user_pk.clone());
+        let mr2 = user_signer.sign(t2).await.unwrap();
+        let _ = finalize_publish(&engine, None, vec![mr2.clone()], false, None, true).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let mr2_id = mr2["id"].as_str().unwrap();
+        let declined = merge_requests::react_inner(&engine, &asst_signing, mr2_id, '-', Some("not now"), false, None, false).await.unwrap();
+        assert_eq!(declined.status, MergeStatus::Declined);
+        assert_eq!(declined.reaction["content"], "- not now");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(merge_requests::list(&engine, &user_pk, "requester", "all").await.unwrap().requests.iter().find(|r| r.request.id == mr2_id).unwrap().status, MergeStatus::Declined);
+        let (_, mut t) = merge_requests::reaction_for(&engine, &mr.id, '+', Some("thanks"), &asst_pk).await.unwrap();
+        t.pubkey = Some(asst_pk.clone());
+        let reaction = engine.assistant_signing().unwrap().sign(t).await.unwrap();
+        assert_eq!(reaction["content"], "+ thanks");
+        let _ = finalize_publish(&engine, None, vec![reaction], false, None, true).await.unwrap();
+        let after = merge_requests::list(&engine, &user_pk, "requester", "all").await.unwrap();
+        assert_eq!(after.requests.iter().find(|r| r.request.id == mr.id).unwrap().status, MergeStatus::Merged);
+        assert!(merge_requests::list(&engine, &asst_pk, "owner", "open").await.unwrap().requests.is_empty(), "merged + declined: nothing open");
+        let _ = event_tags(&index);
+    }
+
+    /// Requests end to end: an unsigned record → listed open → answered by the
+    /// assistant tool (coordinates recorded, no reply event since nothing was
+    /// signed); a signed request → a kind-1111 mention of the assistant in the
+    /// store → the answer posts the assistant's reply under it.
+    #[tokio::test]
+    async fn test_annotation_requests_unsigned_and_signed() {
+        use crate::identity::{encode_nsec, IdentitySession};
+        use crate::requests::{RequestStatus, REQUEST_TAG};
+        const USER_SEC: &str = "0000000000000000000000000000000000000000000000000000000000000007";
+        const ASST_SEC: &str = "0000000000000000000000000000000000000000000000000000000000000008";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::engine::Engine::new(dir.path()).unwrap();
+        let user = Arc::new(Mutex::new(IdentitySession::new()));
+        let user_pk = user
+            .lock()
+            .unwrap()
+            .login_nsec(&encode_nsec(USER_SEC).unwrap())
+            .unwrap();
+        let asst = Arc::new(Mutex::new(IdentitySession::new()));
+        let asst_pk = asst
+            .lock()
+            .unwrap()
+            .login_nsec(&encode_nsec(ASST_SEC).unwrap())
+            .unwrap();
+        engine.set_user_session(user.clone());
+        engine.set_assistant_session(asst.clone());
+        engine.set_assistant_signing(crate::signing::SigningController::new(asst));
+        let engine = Arc::new(engine);
+        std::mem::forget(dir);
+        let signing = crate::signing::SigningController::new(user);
+        let cx = crate::tools::ToolCx {
+            engine: engine.clone(),
+            chat: Arc::new(Mutex::new(ChatState::new())),
+        };
+
+        // A publication to anchor to.
+        let saved = crate::tools::dispatch(
+            &cx,
+            "save_draft",
+            json!({ "title": "Data science overviews", "sections": [{ "title": "Linear regression", "content": "y = Xb" }] }),
+        )
+        .await
+        .unwrap();
+        let out = crate::tools::dispatch(&cx, "sign_draft", json!({ "draft_id": saved["draft_id"] }))
+            .await
+            .unwrap();
+        let index = crate::query::query_by_id(engine.ndb(), out["publication_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let root = crate::publication::insertion::event_coordinate(&index).unwrap();
+        let section = crate::publication::insertion::index_children(&index)[0].clone();
+
+        // Unsigned request (the default): a local record, no event, no
+        // assistant identity involved.
+        let Json(created) = insertions_req_create(&engine, &signing, json!({
+            "root": root, "parent": section, "task": "derive it two ways", "scope": ["section", "web"], "output": "kasten"
+        }))
+        .await;
+        assert_eq!(created.request.status, RequestStatus::Open);
+        assert!(created.request.event_id.is_none(), "unsigned: no event");
+        assert!(created.request.coordinate.is_none());
+        assert!(created.request.parent_event_id.is_some(), "parent version pinned from the store");
+        assert_eq!(created.request.scope, vec!["section", "web"]);
+        assert_eq!(created.request.output, "kasten");
+
+        let listed = crate::tools::dispatch(&cx, "list_requests", json!({ "root": root })).await.unwrap();
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["requests"][0]["id"], created.request.id);
+
+        // The assistant writes a note and closes the record by hand.
+        let note = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "parent": section, "placement": "after", "title": "Closed form", "content": "b = (X'X)^-1 X'y" }),
+        )
+        .await
+        .unwrap();
+        let answered = crate::tools::dispatch(
+            &cx,
+            "answer_request",
+            json!({ "request_id": created.request.id, "summary": "One note, closed form.", "coordinates": [note["coordinate"]] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered["status"], "answered");
+        assert_eq!(answered["answer"]["coordinates"][0], note["coordinate"]);
+        assert_eq!(answered["answer"]["by"], asst_pk);
+        assert!(answered["answer"].get("reply_event_id").is_none(), "no reply event exists any more");
+        let open = crate::tools::dispatch(&cx, "list_requests", json!({})).await.unwrap();
+        assert_eq!(open["count"], 0, "answered requests leave the open list");
+
+        // Signed request: a kind-30041 annotation on the section, signed by
+        // the USER, kept local — the same shape as the notes that answer it.
+        let Json(signed) = insertions_req_create(&engine, &signing, json!({
+            "root": root, "parent": section, "task": "history of the method", "context": "y = Xb", "sign": true
+        }))
+        .await;
+        let ev = signed.event.expect("signed event");
+        assert_eq!(ev["kind"], 30041);
+        assert_eq!(ev["pubkey"], user_pk, "the user signs the ask");
+        let tags = crate::publication::insertion::event_tags(&ev);
+        // The only `p` is the anchor's parent author (the index was signed
+        // by the assistant tool here) — no separate assistant mention.
+        assert_eq!(tags.iter().filter(|t| t[0] == "p").count(), 1, "no assistant mention");
+        assert!(tags.iter().any(|t| t[0] == "p" && t[1] == index["pubkey"]));
+        assert!(tags.iter().any(|t| t[0] == "t" && t[1] == REQUEST_TAG));
+        assert!(tags.iter().any(|t| t[0] == "A" && t[1] == root), "rooted at the publication like any insertion");
+        assert!(tags.iter().any(|t| t[0] == "a" && t[1] == section), "anchored to the section");
+        assert!(tags.iter().any(|t| t[0] == "output" && t[1] == "notes"));
+        assert!(tags.iter().any(|t| t[0] == "context" && t[1] == "y = Xb"));
+        assert!(tags.iter().any(|t| t[0] == "m" && t[1] == "text/markdown"));
+        assert!(tags.iter().any(|t| t[0] == "title" && t[1] == "history of the method"), "title derived from the ask");
+        assert_eq!(signed.request.event_id.as_deref(), ev["id"].as_str());
+        let coord = signed.request.coordinate.clone().expect("a signed request has a coordinate");
+        assert_eq!(coord, crate::publication::insertion::event_coordinate(&ev).unwrap());
+        assert!(crate::query::query_by_id(engine.ndb(), ev["id"].as_str().unwrap()).unwrap().is_some());
+
+        // The reader sees it among the insertions as a request, not a note.
+        let loaded = insertions::load_insertions(
+            &engine,
+            serde_json::from_value(json!({ "root": root, "policy": "local_only" })).unwrap(),
+        )
+        .await
+        .unwrap();
+        let req_item = loaded
+            .insertions
+            .iter()
+            .find(|i| i.coordinate == coord)
+            .expect("the request loads with the insertions");
+        assert_eq!(req_item.role, insertions::InsertionRole::Request);
+        assert!(req_item.request.is_none());
+        let note_item = loaded
+            .insertions
+            .iter()
+            .find(|i| i.coordinate == note["coordinate"])
+            .unwrap();
+        assert_eq!(note_item.role, insertions::InsertionRole::Note);
+        assert!(note_item.request.is_none(), "a note written for no request points nowhere");
+
+        // Open until a note points at it; the record and the event are one
+        // entry in the list (deduped by coordinate).
+        let open = crate::tools::dispatch(&cx, "list_requests", json!({ "root": root })).await.unwrap();
+        assert_eq!(open["count"], 1);
+        assert_eq!(open["requests"][0]["id"], signed.request.id);
+        assert_eq!(open["requests"][0]["coordinate"], coord);
+
+        // `request` must be a 30041 coordinate.
+        let bad = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "parent": section, "title": "x", "content": "y", "request": signed.request.id }),
+        )
+        .await;
+        assert!(bad.is_err(), "a record id is not a request pointer");
+
+        // The answer: an ordinary insertion that points at the request.
+        let answer_note = crate::tools::dispatch(
+            &cx,
+            "propose_insertion",
+            json!({ "root": root, "parent": section, "title": "Gauss and Legendre", "content": "1805, 1809.", "request": coord }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer_note["request"], coord);
+        let answer_ev = crate::query::query_by_id(engine.ndb(), answer_note["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let atags = crate::publication::insertion::event_tags(&answer_ev);
+        assert!(atags.iter().any(|t| t[0] == "request" && t[1] == coord), "the note carries the pointer");
+        let loaded = insertions::load_insertions(
+            &engine,
+            serde_json::from_value(json!({ "root": root, "policy": "local_only" })).unwrap(),
+        )
+        .await
+        .unwrap();
+        let ans_item = loaded
+            .insertions
+            .iter()
+            .find(|i| i.coordinate == answer_note["coordinate"])
+            .unwrap();
+        assert_eq!(ans_item.role, insertions::InsertionRole::Note);
+        assert_eq!(ans_item.request.as_deref(), Some(coord.as_str()), "engine derives the pointer");
+
+        // Answered is derived from the pointer — no answer_request needed.
+        let open = crate::tools::dispatch(&cx, "list_requests", json!({ "root": root })).await.unwrap();
+        assert_eq!(open["count"], 0, "a pointed-at request is answered");
+        let all = crate::tools::dispatch(&cx, "list_requests", json!({ "root": root, "status": "all" })).await.unwrap();
+        assert_eq!(all["count"], 2);
+        let derived = all["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == signed.request.id)
+            .unwrap();
+        assert_eq!(derived["status"], "answered");
+        assert_eq!(derived["answer"]["coordinates"][0], answer_note["coordinate"]);
+        assert_eq!(derived["answer"]["by"], asst_pk);
+        let got = insertions_req::get_request(&engine, &signed.request.id).unwrap();
+        assert_eq!(got.status, RequestStatus::Answered);
+
+        // A signed request with no record (the record deleted, or one that
+        // arrived from a relay) still lists, from the event alone.
+        let store = crate::requests::RequestStore::new(engine.data_dir()).unwrap();
+        store.delete(&signed.request.id).unwrap();
+        let all = crate::tools::dispatch(&cx, "list_requests", json!({ "root": root, "status": "all" })).await.unwrap();
+        assert_eq!(all["count"], 2, "the event stands in for the record");
+        let from_event = all["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["coordinate"] == coord)
+            .expect("listed from the event");
+        assert!(from_event["id"].as_str().unwrap().starts_with("ev_"));
+        assert_eq!(from_event["task"], "history of the method");
+        assert_eq!(from_event["context"], "y = Xb");
+        assert_eq!(from_event["status"], "answered");
+        assert_eq!(from_event["parent"], section);
+        let ev_id = from_event["id"].as_str().unwrap().to_string();
+        assert!(insertions_req::get_request(&engine, &ev_id).is_ok());
+        let closed = crate::tools::dispatch(
+            &cx,
+            "answer_request",
+            json!({ "request_id": ev_id, "summary": "x" }),
+        )
+        .await;
+        assert!(closed.is_err(), "no record to close — the notes are the answer");
+    }
+
+    async fn insertions_req_create(
+        engine: &AppState,
+        signing: &crate::signing::SigningController,
+        body: Value,
+    ) -> Json<insertions_req::RequestResponse> {
+        let req: insertions_req::CreateRequest = serde_json::from_value(body).unwrap();
+        insertions_req::create_handler(State(engine.clone()), Extension(signing.clone()), Json(req))
+            .await
+            .unwrap()
+    }
+    use super::requests as insertions_req;
+
     #[test]
     fn test_nip46_is_a_config_source_now() {
         use crate::identity::IdentitySource;
@@ -10660,5 +11979,98 @@ mod chat_api_tests {
             .unwrap();
         assert_eq!(r["removed"], true);
         assert!(state.chat.lock().unwrap().context.is_empty());
+    }
+
+    /// Notifications: the rules run over the local store for the logged-in
+    /// user; asks are fixed, activity follows the preferences, counts split
+    /// by `how`, and nothing that names someone else ever appears.
+    #[tokio::test]
+    async fn test_notifications_list_follows_rules_and_prefs() {
+        use crate::identity::{encode_nsec, IdentitySession};
+        use crate::notifications::{How, Prefs};
+        const ME_SEC: &str = "0000000000000000000000000000000000000000000000000000000000000009";
+        const THEM_SEC: &str = "000000000000000000000000000000000000000000000000000000000000000b";
+
+        fn signed(sec: &str, kind: u64, content: &str, tags: Vec<Vec<&str>>, t: u64) -> Value {
+            use secp256k1::{PublicKey, Secp256k1, SecretKey};
+            use sha2::{Digest, Sha256};
+            let secp = Secp256k1::new();
+            let sk = SecretKey::from_slice(&hex::decode(sec).unwrap()).unwrap();
+            let pk = hex::encode(&PublicKey::from_secret_key(&secp, &sk).serialize()[1..33]);
+            let tags: Vec<Vec<String>> = tags.iter().map(|t| t.iter().map(|s| s.to_string()).collect()).collect();
+            let serial = serde_json::to_string(&json!([0, pk, t, kind, tags, content])).unwrap();
+            let id = hex::encode(Sha256::digest(serial.as_bytes()));
+            let sig = crate::identity::sign_event_hash(&id, sec).unwrap();
+            json!({ "id": id, "pubkey": pk, "created_at": t, "kind": kind, "tags": tags, "content": content, "sig": sig })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::engine::Engine::new(dir.path()).unwrap();
+        let user = Arc::new(Mutex::new(IdentitySession::new()));
+        let me = user.lock().unwrap().login_nsec(&encode_nsec(ME_SEC).unwrap()).unwrap();
+        engine.set_user_session(user.clone());
+        let engine = Arc::new(engine);
+        let data_dir = dir.path().to_path_buf();
+        std::mem::forget(dir);
+
+        // my publication: an index and one section, signed by me
+        let sec = signed(ME_SEC, 30041, "body", vec![vec!["d", "s1"], vec!["title", "Against method"]], 100);
+        let sec_coord = format!("30041:{me}:s1");
+        let idx = signed(ME_SEC, 30040, "", vec![vec!["d", "pub"], vec!["title", "On Method"], vec!["a", &sec_coord]], 101);
+        let root = format!("30040:{me}:pub");
+        // theirs: a highlight of my section, a comment on my root, an 818 to me, a reaction to nothing of mine,
+        // and a signed annotation request on my publication
+        let hl = signed(THEM_SEC, 9802, "the burden is on the newcomer", vec![vec!["a", &sec_coord], vec!["p", &me]], 200);
+        let cm = signed(THEM_SEC, 1111, "needs Mill", vec![vec!["A", &root], vec!["K", "30040"], vec!["P", &me]], 201);
+        let mr = signed(THEM_SEC, 818, "relink 2 terms", vec![vec!["a", &root], vec!["e", &"1".repeat(64)], vec!["p", &me]], 202);
+        let rx = signed(THEM_SEC, 7, "+", vec![vec!["e", &"9".repeat(64)], vec!["p", &"c".repeat(64)]], 203);
+        let rq = signed(THEM_SEC, 30041, "define these words in the context of these events: newcomer",
+            vec![vec!["d", "rq1"], vec!["title", "Define: newcomer"], vec!["t", "annotation-request"], vec!["A", &root], vec!["a", &sec_coord]], 204);
+        for ev in [&sec, &idx, &hl, &cm, &mr, &rx, &rq] {
+            engine.ingest_event(&serde_json::to_string(ev).unwrap()).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        // defaults: the asks only
+        let prefs = Prefs::load(&data_dir);
+        let r = notifications::list_notifications(&engine, &me, &prefs, "open").await.unwrap();
+        let act_keys: Vec<&str> = r.acts.iter().map(|x| x.key.as_str()).collect();
+        assert!(act_keys.contains(&"818"), "the 818 is an ask: {act_keys:?}");
+        assert!(act_keys.contains(&"request-on-mine"), "the signed request is an ask: {act_keys:?}");
+        assert_eq!(r.acts.len(), 2);
+        assert!(r.activity.is_empty(), "9802 / 1111 are off by default");
+        assert_eq!(r.counts.acts, 2);
+        let mr_row = r.acts.iter().find(|x| x.key == "818").unwrap();
+        assert_eq!(mr_row.anchor.root.as_deref(), Some(root.as_str()));
+        assert!(mr_row.summary.contains("merge request on On Method"), "{}", mr_row.summary);
+        assert_eq!(mr_row.status.as_deref(), Some("open"), "an 818 with no verdict yet is open");
+        assert!(mr_row.verdict.is_none());
+        assert!(r.done.is_empty());
+        assert!(r.mine.is_empty());
+
+        // enable highlights (count) + comments (list): both show, the stray reaction never does
+        let mut prefs = Prefs::load(&data_dir);
+        prefs.set("9802", Some(true), Some(How::Count)).unwrap();
+        prefs.set("1111", Some(true), Some(How::List)).unwrap();
+        prefs.save(&data_dir).unwrap();
+        let r = notifications::list_notifications(&engine, &me, &Prefs::load(&data_dir), "open").await.unwrap();
+        let keys: Vec<&str> = r.activity.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert!(keys.contains(&"9802") && keys.contains(&"1111"));
+        assert!(!r.activity.iter().chain(r.acts.iter()).any(|x| x.kind == 7), "a reaction to nothing of mine never appears");
+        assert_eq!((r.counts.acts, r.counts.activity_count, r.counts.activity_list), (2, 1, 1));
+        let hl_row = r.activity.iter().find(|x| x.key == "9802").unwrap();
+        assert!(hl_row.summary.contains("highlighted §Against method of On Method"), "{}", hl_row.summary);
+        assert_eq!(hl_row.anchor.parent.as_deref(), Some(sec_coord.as_str()));
+
+        // turning on the generic reaction rule still keeps the unrelated 7 out
+        prefs.set("7", Some(true), None).unwrap();
+        let r = notifications::list_notifications(&engine, &me, &prefs, "open").await.unwrap();
+        assert!(!r.activity.iter().any(|x| x.kind == 7));
+
+        // muted author → nothing from them
+        engine.ignore_list().write().await.pubkeys.insert(hl["pubkey"].as_str().unwrap().to_string());
+        let r = notifications::list_notifications(&engine, &me, &prefs, "open").await.unwrap();
+        assert!(r.acts.is_empty() && r.activity.is_empty(), "the ignore list applies before counting");
     }
 }

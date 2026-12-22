@@ -270,6 +270,9 @@ pub struct Engine {
     claude_sessions_dir: Option<std::path::PathBuf>,
     /// Network activity tracker (mode + fetch log)
     network: Arc<NetworkActivity>,
+    /// The local store's change stream (`store_events.rs`): every ingest
+    /// and every request-record change, for the reader's live re-reads.
+    store_events: tokio::sync::broadcast::Sender<crate::store_events::StoreEvent>,
     /// NIP-11 relay information cache (process-wide, 1h TTL)
     nip11_cache: crate::nip11::Nip11Cache,
     /// Last local-DB inventory snapshot + the options that produced it.
@@ -440,6 +443,9 @@ impl Engine {
             relay_config.general.urls, relay_config.fetch.urls, relay_config.publish.urls
         );
 
+        let network = Arc::new(NetworkActivity::new(NetworkMode::Confirm));
+        network.set_bulk_trusted(&relay_config.bulk);
+
         Ok(Engine {
             ndb: Arc::new(ndb),
             relay_config: StdRwLock::new(relay_config),
@@ -461,7 +467,8 @@ impl Engine {
             // main.rs still overrides this from `config.network.mode`, but the
             // pre-config default must be Confirm so a fresh / zero-config / parse-
             // failed boot never auto-fetches (matches config.rs's default_network_mode).
-            network: Arc::new(NetworkActivity::new(NetworkMode::Confirm)),
+            network,
+            store_events: tokio::sync::broadcast::channel(512).0,
             nip11_cache: crate::nip11::Nip11Cache::new(),
             inventory_cache: std::sync::Mutex::new(None),
             known_kinds: std::sync::Mutex::new(None),
@@ -950,6 +957,7 @@ impl Engine {
             publish: rc.publish.urls.clone(),
             broadcast: rc.broadcast.urls.clone(),
             auth: rc.auth.urls.clone(),
+            bulk: rc.bulk.clone(),
             search: rc.search.clone(),
             legacy_indexer: Vec::new(),
             named: rc.named_sets.clone(),
@@ -1467,6 +1475,8 @@ impl Engine {
             // Auth opt-ins are local consent, not functional routing —
             // a reset drops them like broadcast.
             rc.auth.urls = sets.auth.clone();
+            // Bulk trust is consent too — dropped with the rest.
+            rc.bulk = sets.bulk.clone();
             rc.search = sets.search.clone();
             // Search kinds are functional routing config: a reset returns
             // them to the seeded defaults, dropping any user-added ones —
@@ -1498,6 +1508,10 @@ impl Engine {
     /// relays (and, later, importable). Best-effort: warns rather than failing
     /// the mutation, matching `add_relay`'s write-through philosophy.
     fn persist_relay_sets_to_config(&self) {
+        // Every relay mutation lands here: keep the publish gate's copy
+        // of the bulk-trusted set current.
+        self.network
+            .set_bulk_trusted(&self.relay_config.read().unwrap().bulk);
         let Some(path) = self.config_path.clone() else {
             return;
         };
@@ -1891,7 +1905,7 @@ impl Engine {
     ///
     /// Author resolution is engine-side by the same rule that puts kind-0
     /// parsing here (the web renders the name it is given).
-    fn label_author_buckets(&self, buckets: &mut [search::TagValueCount]) {
+    pub(crate) fn label_author_buckets(&self, buckets: &mut [search::TagValueCount]) {
         let keys: Vec<[u8; 32]> = buckets
             .iter()
             .map(|b| query::parse_hex_pubkey(&b.value).unwrap_or([0u8; 32]))
@@ -2558,6 +2572,52 @@ impl Engine {
         self.sync_embeddings_full().await
     }
 
+    /// Take the embed-pass guard for a destructive maintenance action, or
+    /// refuse while a pass runs: a pass mid-flight would save the old vectors
+    /// back (delete index) or re-download the model on its next batch
+    /// (delete model).
+    fn embed_maintenance_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.embedding_sync_guard.try_lock().map_err(|_| {
+            EngineError::BadRequest(
+                "An embedding pass is running — try again when it finishes".into(),
+            )
+        })
+    }
+
+    /// Delete the embedding index: empty it in memory and remove its files.
+    /// Returns the bytes freed. Nothing rebuilds it on its own afterwards —
+    /// the boot reconciliation scan is marked done, so only events ingested
+    /// from now on (with auto-embed on) or an explicit Sync / Reindex embed
+    /// again.
+    pub async fn delete_embedding_index(&self) -> Result<u64> {
+        let emb = self
+            .embedding
+            .as_ref()
+            .ok_or_else(|| EngineError::Config("Embedding not enabled".into()))?;
+        let _guard = self.embed_maintenance_guard()?;
+        let freed = emb.write().await.delete_files()?;
+        self.embed_dirty.lock().unwrap().clear();
+        self.embed_boot_scan_done
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(freed)
+    }
+
+    /// Unload the embedding model and delete its downloaded files. Returns
+    /// the bytes freed. The background loop skips while the model is absent
+    /// (it never triggers the download), so this stays deleted until the user
+    /// downloads it again, runs a `~:` search, or syncs.
+    pub async fn delete_embedding_model(&self) -> Result<u64> {
+        let emb = self
+            .embedding
+            .as_ref()
+            .ok_or_else(|| EngineError::Config("Embedding not enabled".into()))?;
+        let _guard = self.embed_maintenance_guard()?;
+        // The write lock waits out any in-flight embed / download holding a
+        // read lock on the index.
+        let mut index = emb.write().await;
+        index.delete_model()
+    }
+
     /// Query events using NIP-01 filters with the specified fetch policy
     pub async fn get_events(
         &self,
@@ -2737,8 +2797,23 @@ impl Engine {
         debug!("Ingest succeeded");
         if let Ok(ev) = serde_json::from_str::<Value>(event_json) {
             self.note_ingest_batch(std::slice::from_ref(&ev));
+            if let Some(handle) = crate::store_events::StoreEvent::ingested(&ev) {
+                self.emit_store_event(handle);
+            }
         }
         Ok(())
+    }
+
+    /// Subscribe to the local store's change stream.
+    pub fn subscribe_store_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::store_events::StoreEvent> {
+        self.store_events.subscribe()
+    }
+
+    /// Announce a change on the store stream (no listeners = no-op).
+    pub fn emit_store_event(&self, ev: crate::store_events::StoreEvent) {
+        let _ = self.store_events.send(ev);
     }
 
     /// Record that `event_json` (a raw signed event object `{...}`) has been
@@ -3326,6 +3401,36 @@ impl Engine {
             doc_results,
             tag_counts: std::collections::HashMap::new(),
         })
+    }
+
+    /// Delete one file from the documents folder and its `doc:<name>:<page>`
+    /// vectors from the index. `name` is a bare basename (the caller strips
+    /// directory parts). Returns how many vectors were dropped.
+    pub async fn delete_document(&self, name: &str) -> Result<usize> {
+        let path = self.documents_dir.join(name);
+        if !path.is_file() {
+            return Err(EngineError::NotFound(format!("No document named {name}")));
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| EngineError::Database(format!("Failed to delete {name}: {e}")))?;
+
+        let Some(emb) = self.embedding.as_ref() else {
+            return Ok(0);
+        };
+        let prefix = format!("doc:{name}:");
+        let mut index = emb.write().await;
+        let keys: Vec<String> = index
+            .all_ids()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect();
+        for k in &keys {
+            index.remove(k)?;
+        }
+        if !keys.is_empty() {
+            index.save()?;
+        }
+        Ok(keys.len())
     }
 
     /// Sync document embeddings: parse all docs, embed pages not yet in HNSW

@@ -30,6 +30,7 @@ use crate::api::AppState;
 use crate::engine::FetchPolicy;
 use crate::error::EngineError;
 use crate::publication::event_util::{coord_parts, event_coordinate, event_tags, index_children};
+use crate::publication::insertion::{is_definition, is_glossary};
 use crate::signing::EventTemplate;
 use crate::publication::merge_request::{destination_set, find_replacements, index_diff, is_deliverable, line_diff, reaction_template, resolve_status, verdict_of, Destination, DiffHunk, IndexDiff, MergeRequest, MergeStatus};
 
@@ -439,6 +440,15 @@ pub struct ReviewIndex {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ReviewDefinition {
+    pub coordinate: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub term: Option<String>,
+    /// Listed by a glossary bundle the derivative index carries.
+    pub promoted_in_source: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ReviewResponse {
     pub merge_request: MergeRequest,
     pub status: MergeStatus,
@@ -450,8 +460,13 @@ pub struct ReviewResponse {
     pub sections: Vec<ReviewSection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<ReviewIndex>,
+    pub definitions: Vec<ReviewDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The agent's review record (`review_ask`), when one was written — a
+    /// local record beside the ask, never an event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::reviews::Review>,
 }
 
 /// Tag names that carry references — the ones a relink adds and a review
@@ -535,7 +550,7 @@ async fn local_addressable(engine: &AppState, coord: &str) -> Result<Option<Valu
 
 /// The review of a local 818 for `me` (its owner or its requester; 403 for
 /// anyone else): status, the base pairing, one entry per replaced section
-/// with the owner's next version, the index diff.
+/// with the owner's next version, the index diff, the definitions cited.
 pub async fn review(engine: &AppState, id: &str, me: &str) -> Result<ReviewResponse, EngineError> {
     let ev = engine
         .get_by_id(id, FetchPolicy::LocalOnly)
@@ -570,6 +585,8 @@ pub async fn review(engine: &AppState, id: &str, me: &str) -> Result<ReviewRespo
     let now = super::unix_now_i64();
     let mut sections = Vec::new();
     let mut index = None;
+    let mut cited: Vec<String> = Vec::new();
+    let mut promoted_in_source: Vec<String> = Vec::new();
     if mr.target_kind != 30040 {
         let (next, added, removed) = next_section(&current, &source, &owner, now);
         let tags = event_tags(&current);
@@ -583,6 +600,7 @@ pub async fn review(engine: &AppState, id: &str, me: &str) -> Result<ReviewRespo
             tags_removed: removed,
             next,
         });
+        cited.extend(a_values(&source));
     } else {
         // base sections (current versions) and the source's children
         let mut base_sections = Vec::new();
@@ -631,10 +649,32 @@ pub async fn review(engine: &AppState, id: &str, me: &str) -> Result<ReviewRespo
                 tags_removed: removed,
                 next,
             });
+            cited.extend(a_values(derivative));
         }
         let diff = index_diff(&current, &source, &replacements);
         let next = next_index(&current, &diff, &owner, now);
+        // glossary bundles the source lists → the definitions they promote
+        for c in &src_children {
+            if is_glossary(c) {
+                promoted_in_source.extend(index_children(c));
+            }
+        }
         index = Some(ReviewIndex { diff, next });
+    }
+    cited.sort();
+    cited.dedup();
+    let mut definitions = Vec::new();
+    for c in cited {
+        if let Some(e) = local_addressable(engine, &c).await? {
+            if is_definition(&e) {
+                let tags = event_tags(&e);
+                definitions.push(ReviewDefinition {
+                    coordinate: c.clone(),
+                    term: first_tag(&tags, "title").map(String::from),
+                    promoted_in_source: promoted_in_source.contains(&c),
+                });
+            }
+        }
     }
     let note = moved_on.then(|| format!("based on an older version of {} — the diff is against the owner's current one", mr.target));
     Ok(ReviewResponse {
@@ -645,9 +685,15 @@ pub async fn review(engine: &AppState, id: &str, me: &str) -> Result<ReviewRespo
         source: ReviewSource { coordinate: source_coord, id: source_id },
         sections,
         index,
+        definitions,
         note,
+        review: crate::reviews::ReviewStore::new(engine.data_dir()).ok().and_then(|st| st.load(id).ok().flatten()),
         merge_request: mr,
     })
+}
+
+fn a_values(ev: &Value) -> Vec<String> {
+    event_tags(ev).into_iter().filter(|t| tag_name(t) == "a").filter_map(|t| t.get(1).cloned()).collect()
 }
 
 fn format_of(ev: &Value) -> String {
@@ -670,6 +716,23 @@ pub async fn review_handler(
         .or_else(|| engine.my_pubkey())
         .ok_or_else(|| EngineError::Auth("no identity — log in to review a merge request".into()))?;
     Ok(Json(review(&engine, &id, &me).await?))
+}
+
+/// GET /api/v1/merge-requests/:id/review — the agent's review record for
+/// an 818 (`review_ask`), or 404 when none was written.
+pub async fn agent_review_handler(
+    State(engine): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::reviews::Review>, EngineError> {
+    let id = id.trim().to_string();
+    if !super::is_hex64(&id) {
+        return Err(EngineError::BadRequest("id must be the 818's 64-hex event id".into()));
+    }
+    let store = crate::reviews::ReviewStore::new(engine.data_dir())?;
+    store
+        .load(&id)?
+        .map(Json)
+        .ok_or_else(|| EngineError::NotFound(format!("no review for merge request {id}")))
 }
 
 #[derive(Debug, Deserialize, Default)]

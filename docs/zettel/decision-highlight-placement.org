@@ -1,0 +1,59 @@
+#+TITLE: Decision: highlights match the text as read; old versions hide by default
+#+TYPE: decision
+#+STATUS: decided
+#+DATE: 2026-11-30
+
+A kind-9802 carries the text its author /saw/: a ={{ref:…|Label}}= shows
+as =Label=, a =`code`= span without its backticks. The resolver matched
+that against the section's /source/, so any highlight across markup
+silently painted nowhere — and the drawer's own TS =includes()= twin
+failed the same way, so the entry could not navigate either. Separately,
+most highlights pin (=e=) a section version that has since been edited:
+52 of 74 in the author's store on 2026-11-30.
+
+* The decision
+
+- *Match the visible text, keep source offsets.* =resolve_highlight_spans=
+  gains a third pass (after verified =offset= pins and plain substrings):
+  a projection of the source — nostrdown tokens → display label (else the
+  target as written), inline markers (=` * _ ~ = + # >=) dropped,
+  whitespace collapsed, casefolded — with every projected char mapped to
+  its source UTF-16 range. A hit maps back to a source span (a partial
+  token covers the whole token). The needle gets the same projection, so
+  the two sides stay symmetric.
+- *Placement is engine-side.* =discussions/list= returns
+  =highlight_placement[id] = { section, stale }= (=place_highlights=):
+  the section it resolves in (a section-tagged highlight keeps its own
+  section even when unresolved, so it stays navigable; an index-tagged
+  one cascades to the first section that resolves it), and =stale= when
+  its =e= pin is not the newest local version of the document it tags.
+  An index (30040) republish never makes a highlight stale — text lives
+  in sections. The reader's =includes()= twin is gone (drawer + outline
+  counts read the placement), and a document-level highlight paints only
+  in its placed section.
+- *Old versions are hidden by default.* The drawer shows a
+  =hiding N from old versions= toggle and badges each one; clicking an
+  old highlight's mark turns the toggle on.
+- *Per-author visibility* is view state: the author swatch in the drawer
+  toggles that author's highlights in the text (greyed in the list).
+- *Scroll stays scroll.* A drawer click in scroll view loads + scrolls the
+  section in place and waits for the mark; it no longer flips to paged.
+
+* Where
+
+=src/discussions.rs= (=visible_projection=, =place_highlights=, tests),
+=src/api.rs= (=DiscussionsListResponse.highlight_placement=),
+=web/src/lib/components/HighlightsDrawer.svelte=,
+=web/src/lib/wm/renderers/ReaderBuffer.svelte=.
+
+* Open
+
+- =stale= hides; it does not diff. A future pass could show an old
+  highlight whose text still resolves unchanged as current.
+- Markdown links =[text](url)= and AsciiDoc macros still sit in the
+  projection as source; a highlight across one falls through.
+
+Related: [[file:feat-reader.org][Reader]],
+[[file:feat-discussions.org][Discussions & highlights]],
+[[file:idea-highlighters.org][Highlighters]],
+[[file:decision-nostrdown-parsing.org][Nostrdown parsing lives in Rust]].

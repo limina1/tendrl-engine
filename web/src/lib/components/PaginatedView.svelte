@@ -1,9 +1,11 @@
 <script lang="ts">
+	import * as api from '$lib/api';
 	import type { LazySection } from '$lib/types';
 	import { threadContainsId, type ThreadNode } from '$lib/discussions/thread';
 	import type { Highlight } from '$lib/discussions/highlights';
 	import { getAppState } from '$lib/state.svelte';
 	import SectionCard from './SectionCard.svelte';
+	import NotesStrip from './NotesStrip.svelte';
 	import { coordMatchesAddr } from '$lib/nostr/nostrdown';
 	import type { ResolutionTracker } from '$lib/nostr/resolution-progress.svelte';
 	import type { LayerPick } from '$lib/layers/use.svelte';
@@ -24,9 +26,18 @@
 		focusedHighlightId = null,
 		threadsFor = null,
 		focusedCommentId = null,
+		insertionsFor = null,
+		rootInsertions = null,
+		onopeninsertion = undefined,
+		oninsertionpromoted = undefined,
+		requestsFor = null,
+		rootRequests = null,
+		onrequestschanged = undefined,
 		publicationAtag = undefined,
 		siblings = undefined,
 		resolution = undefined,
+		hotAddr = null,
+		onannotate = undefined,
 		layerPick = undefined,
 		forceSource = false,
 		pubTitle = null,
@@ -55,6 +66,17 @@
 		 *  render beneath it. Pass null to suppress inline threads. */
 		threadsFor?: ((addr: { kind: number; pubkey: string; d_tag: string }) => ThreadNode[]) | null;
 		focusedCommentId?: string | null;
+		/** Lookup: section addr → loaded NKBIP-01 insertions anchored to it. */
+		insertionsFor?: ((addr: { kind: number; pubkey: string; d_tag: string }) => api.LoadedInsertion[]) | null;
+		/** Insertions anchored to the index itself: shown on the first / last page. */
+		rootInsertions?: { before: api.LoadedInsertion[]; after: api.LoadedInsertion[] } | null;
+		onopeninsertion?: ((ins: api.LoadedInsertion) => void) | undefined;
+		oninsertionpromoted?: ((resp: api.PromotionResponse) => void) | undefined;
+		/** Lookup: section addr → annotation requests asked on it. */
+		requestsFor?: ((addr: { kind: number; pubkey: string; d_tag: string }) => api.AnnotationRequest[]) | null;
+		/** Requests on the publication itself — shown on the first page. */
+		rootRequests?: api.AnnotationRequest[] | null;
+		onrequestschanged?: (() => void) | undefined;
 		/** Containing publication coordinate ("30040:pubkey:dtag") — context for
 		 *  resolving nostrdown `{{ref:…}}` sibling references. */
 		publicationAtag?: string | undefined;
@@ -63,6 +85,11 @@
 		siblings?: { title?: string; d_tag: string }[] | undefined;
 		/** The reader's resolution-progress tracker (threaded, not context). */
 		resolution?: ResolutionTracker;
+		/** The annotations table's hovered card anchor — the page lights up
+		 *  (`.anchor-hot`) with a "N cards →" tip when it is that section. */
+		hotAddr?: { root: string; addr: string; count: number } | null;
+		/** The title row's "n annotate" — the annotate window on this section. */
+		onannotate?: ((section: LazySection) => void) | undefined;
 		/** Rendering layer picked for the enclosing buffer (see ContinuousView). */
 		layerPick?: LayerPick;
 		forceSource?: boolean;
@@ -70,6 +97,29 @@
 
 	const section = $derived(sections[currentSection]);
 	const total = $derived(sections.length);
+	const hot = $derived(
+		!!hotAddr &&
+			!!section &&
+			`${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}` === hotAddr.addr
+	);
+	// Every card this page carries: the publication's own requests and
+	// front matter on the first page, the appendix on the last, and the
+	// section's own requests + notes in between.
+	const pageRequests = $derived.by(() => {
+		if (!section) return [] as api.AnnotationRequest[];
+		const out: api.AnnotationRequest[] = [];
+		if (currentSection === 0 && rootRequests) out.push(...rootRequests);
+		if (requestsFor) out.push(...requestsFor(section.addr));
+		return out;
+	});
+	const pageInsertions = $derived.by(() => {
+		if (!section) return [] as api.LoadedInsertion[];
+		const out: api.LoadedInsertion[] = [];
+		if (currentSection === 0 && rootInsertions) out.push(...rootInsertions.before);
+		if (insertionsFor) out.push(...insertionsFor(section.addr));
+		if (currentSection === sections.length - 1 && rootInsertions) out.push(...rootInsertions.after);
+		return out;
+	});
 	const threads = $derived(threadsFor && section ? threadsFor(section.addr) : []);
 	const highlights = $derived(highlightsFor && section ? highlightsFor(section.addr) : []);
 
@@ -151,6 +201,13 @@
 				relays={section.relays}
 				orientation="horizontal"
 			/>
+			{#if onannotate}
+				<button
+					class="section-annotate"
+					onclick={() => onannotate?.(section)}
+					title="Annotate this section (n) — a request to your agent, or a definition by hand"
+				><b>n</b> annotate</button>
+			{/if}
 		</div>
 	{/if}
 	<!-- Reading typography (face / size / measure / leading) rides on the
@@ -169,19 +226,35 @@
 				<span class="nested-page__hint">Nested publication — refocus ⟳</span>
 			</button>
 		{:else if section}
-			<SectionCard
-				{section}
-				{highlights}
-				{focusedHighlightId}
-				{publicationAtag}
-				{siblings}
-				{resolution}
-				{layerPick}
-				{forceSource}
-				{pubTitle}
-				{onopenrecordings}
-				onopenlocal={openLocalSection}
-			/>
+			<div
+				class="section pv-section"
+				class:anchor-hot={hot}
+				data-section-addr={`${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}`}
+			>
+				{#if hot}
+					<span class="anchor-tip">{hotAddr?.count ?? 0} {hotAddr?.count === 1 ? 'card' : 'cards'} →</span>
+				{/if}
+				<div class="section__main">
+					<SectionCard
+						{section}
+						{highlights}
+						{focusedHighlightId}
+						{publicationAtag}
+						{siblings}
+						{resolution}
+						{layerPick}
+						{forceSource}
+						{pubTitle}
+						{onopenrecordings}
+						onopenlocal={openLocalSection}
+					/>
+				</div>
+				{#if pageRequests.length > 0 || pageInsertions.length > 0}
+					<div class="section__notes">
+						<NotesStrip requests={pageRequests} insertions={pageInsertions} {onopeninsertion} {onrequestschanged} {oninsertionpromoted} />
+					</div>
+				{/if}
+			</div>
 			{#if threads.length > 0}
 				<div class="paginated-threads">
 					<button
@@ -223,7 +296,50 @@
 		flex: 1;
 		overflow-y: auto;
 	}
-
+	/* The page: SectionCard centres itself in the measure; the cards under
+	   it (inline) share that column. Lit from the annotations table the same
+	   way a scroll-view section is. */
+	.pv-section {
+		position: relative;
+		max-width: var(--rd-measure, none);
+		margin-inline: auto;
+	}
+	.pv-section > .section__notes {
+		padding: 0 16px 12px;
+	}
+	.section-annotate {
+		margin-left: auto;
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		line-height: 1.4;
+		padding: 1px 6px;
+		border-radius: var(--r-sm);
+		border: 1px solid var(--panel-border);
+		background: transparent;
+		color: var(--base6);
+		cursor: pointer;
+	}
+	.section-annotate b { color: var(--green); font-weight: 700; }
+	.section-annotate:hover { border-color: var(--green); color: var(--fg); }
+	.section.anchor-hot {
+		box-shadow: -3px 0 0 0 var(--id-local);
+	}
+	.section .anchor-tip {
+		position: absolute;
+		left: 0;
+		top: -14px;
+		padding: 0 4px;
+		background: var(--bg);
+		font-family: var(--font-mono);
+		font-size: var(--t-3xs);
+		font-weight: 600;
+		line-height: 1.2;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--id-local);
+		pointer-events: none;
+		z-index: 1;
+	}
 	.paginated-nav {
 		display: flex;
 		align-items: center;

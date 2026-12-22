@@ -135,6 +135,11 @@ pub struct RelayConfig {
     /// URLs filled at runtime from `relays.json`.
     #[serde(skip, default)]
     pub search: Vec<String>,
+    /// Bulk-trusted relays (`relay_store::RelaySets::bulk`): a send of
+    /// more than 50 events to only these skips the "are you sure".
+    /// Filled at runtime from `relays.json`.
+    #[serde(skip, default)]
+    pub bulk: Vec<String>,
     /// User-defined named relay sets (NIP-51 kind 30002). Loaded from
     /// `relays.json` at runtime; never deserialized from TOML.
     #[serde(skip, default)]
@@ -245,6 +250,7 @@ impl Default for RelayConfig {
             broadcast: default_broadcast(),
             auth: default_auth(),
             search: Vec::new(),
+            bulk: Vec::new(),
             named_sets: Vec::new(),
             search_kinds: std::collections::BTreeMap::new(),
             inactive: std::collections::BTreeMap::new(),
@@ -305,6 +311,7 @@ impl RelayConfig {
             "broadcast" => Some(&mut self.broadcast.urls),
             "auth" => Some(&mut self.auth.urls),
             "search" => Some(&mut self.search),
+            "bulk" => Some(&mut self.bulk),
             _ => None,
         }
     }
@@ -319,6 +326,7 @@ impl RelayConfig {
         self.broadcast.urls = sets.broadcast.clone();
         self.auth.urls = sets.auth.clone();
         self.search = sets.search.clone();
+        self.bulk = sets.bulk.clone();
         self.named_sets = sets.named.clone();
         self.search_kinds = sets.search_kinds.clone();
         self.inactive = sets.inactive.clone();
@@ -458,6 +466,11 @@ pub struct AiConfig {
     /// "everything but publish" policy. Persisted by the AI Tools settings tab.
     #[serde(default)]
     pub enabled_tools: Option<Vec<String>>,
+    /// The catalog as it was when `enabled_tools` was last saved. A tool
+    /// that is not in this list was added by a later build and gets its
+    /// default enablement instead of being silently frozen out.
+    #[serde(default)]
+    pub known_tools: Option<Vec<String>>,
     /// Path to a Markdown file prepended to the agent's system prompt, re-read
     /// each turn so edits apply live. Relative paths resolve against the config
     /// file's directory. Defaults to `prompt.md`.
@@ -475,7 +488,34 @@ impl Default for AiConfig {
             echo: false,
             max_tool_turns: default_max_tool_turns(),
             enabled_tools: None,
+            known_tools: None,
             system_prompt_path: None,
+        }
+    }
+}
+
+/// MCP transport settings (`/mcp`, Streamable HTTP) — the engine as a tool
+/// server for an external harness (Claude Code, Codex).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// Serve `/mcp` at all. Default true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Bearer token a harness must present. `None` ⇒ one is minted once
+    /// into `<data_dir>/mcp-token` (0600) and reused on every boot.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            token: None,
         }
     }
 }
@@ -504,6 +544,9 @@ pub struct Config {
     /// Network mode settings
     #[serde(default)]
     pub network: NetworkConfig,
+    /// MCP transport (`/mcp`)
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// Editor UI defaults (line numbers, vim mode, insert behaviour)
     #[serde(default)]
     pub editor: EditorConfig,

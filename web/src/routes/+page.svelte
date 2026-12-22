@@ -18,6 +18,8 @@
 		type LeaderNode,
 		type SubPrefix
 	} from '$lib/wm/leader';
+	import { annotationsBufferId, rootFromReaderId } from '$lib/components/annotations/table-model';
+	import { readerActions, shellKeys } from '$lib/wm/reader-actions';
 	import { commands, commandInShell } from '$lib/wm/commands';
 	import {
 		effectiveKeybinding,
@@ -37,6 +39,7 @@
 	import { rendererFor, toursForClass } from '$lib/wm/registry';
 	import { getAppState, type ModalNavEntry } from '$lib/state.svelte';
 	import * as api from '$lib/api';
+	import { notifications } from '$lib/notifications.svelte';
 	import { resolveStatus } from '$lib/nostr/resolve-status.svelte';
 	import { themeById } from '$lib/themes';
 	import {
@@ -256,6 +259,8 @@
 	// Redirect AppState navigation calls to spawn buffers in the shell
 	// instead of route-navigating away from the single-page app.
 	app.setNavigationHandlers({
+		onMergeRequestReview: (id) => openMergeRequestReview(id),
+		onAnnotationsTable: (root) => openAnnotationsTable(root),
 		onPublication: (pubkey, d_tag) => {
 			store.openBuffer({
 				className: 'work',
@@ -396,6 +401,16 @@
 	// the standalone 5 s poll that used to run here was a duplicate, and it
 	// wasn't document.hidden-gated. A fast local poll runs ONLY while the
 	// popover is open (visible by definition) so the fetch list stays live.
+	// Notifications pill: what is for the user — asks (need an act) and the
+	// activity kinds chosen in Settings › Notifications. One pill, one buffer.
+	const notif = $derived(notifications.state);
+	const notifZero = $derived(notif.counts.acts === 0 && notif.counts.activity_count === 0);
+	function openNotifications() {
+		store.openBuffer({
+			className: 'work',
+			buffer: { id: 'notifications', kind: 'notifications', label: 'notifications', kicker: '🔔' }
+		});
+	}
 	// Agent services pill (desktop twin of the drawer's "agent services"
 	// section): the pill reads the active service + balance; its popover lists
 	// every service with the same dot-to-switch / open-to-manage rows.
@@ -767,6 +782,16 @@
 			// elsewhere" path; otherwise open blank for a pure paste.
 			const sel = window.getSelection()?.toString().trim() ?? '';
 			app.highlightComposer = sel ? { text: sel } : {};
+			closeMinibuffer();
+			return;
+		}
+		if (cmd.id === 'tendrl-highlights-drawer') {
+			closeMinibuffer();
+			toggleHighlights();
+			return;
+		}
+		if (cmd.id === 'tendrl-annotations-table') {
+			openAnnotationsTable();
 			closeMinibuffer();
 			return;
 		}
@@ -1144,8 +1169,112 @@
 					kicker: 'kind:0'
 				}
 			}),
-		openCompose
+		openCompose,
+		openAnnotationsTable,
+		openNotifications,
+		toggleHighlights
 		});
+	}
+
+	// SPC t h — the focused reader's highlights drawer, keyboard in it.
+	function toggleHighlights() {
+		const fb = focusedBuffer;
+		const act = fb?.kind === 'reader' ? readerActions.get(fb.id) : undefined;
+		if (!act) {
+			app.pushToast('Open a publication in a reader first', 'info');
+			return;
+		}
+		act.toggleHighlights();
+	}
+
+	// Annotations table for the focused reader (docs/annotations-table-contract.org).
+	// Track 0 wiring: resolves the root from the focused reader buffer's id and
+	// opens the table buffer. Track B refines desktop into a split beside the
+	// reader (store.splitFocused) and keeps openBuffer for the mobile shell.
+	// `rootArg` = a caller that already knows the publication (a reader
+	// card's "≡ row", the review's "← ledger"); absent, the focused reader.
+	function openAnnotationsTable(rootArg?: string) {
+		const fb = focusedBuffer;
+		const root = rootArg ?? (fb?.kind === 'reader' ? rootFromReaderId(fb.id) : null);
+		if (!root) {
+			app.pushToast('Open a publication in a reader first', 'info');
+			return;
+		}
+		const known = store.openBuffers.find((b) => b.buffer.id === annotationsBufferId(root))?.buffer;
+		const reader = store.openBuffers.find((b) => b.buffer.id === `reader:${root}`)?.buffer;
+		const buf = known ?? {
+			id: annotationsBufferId(root),
+			kind: 'annotations',
+			label: 'annotations',
+			kicker: (rootArg ? reader?.kicker : fb?.kicker || fb?.label) || 'table'
+		};
+		// Mobile: the table is the focused work buffer, listed in the drawer.
+		if (shell.mode === 'mobile') {
+			store.openBuffer({ className: 'work', buffer: buf });
+			return;
+		}
+		// Desktop: split the focused reader's window (reader | table). The
+		// buffer is registered in openBuffers so the switcher and kill paths
+		// see it — splitFocused only edits the tree. If the table is already
+		// a window in this slot, focus it instead of splitting again.
+		if (!store.openBuffers.some((b) => b.buffer.id === buf.id)) {
+			store.openBuffers = [...store.openBuffers, { className: 'work', buffer: buf }];
+		}
+		const pos = store.focusedSlot;
+		const tree = store.slotTrees[pos];
+		type Node = { type: 'leaf'; buffer: { id: string } } | { type: 'split'; children: Node[] };
+		const pathOf = (n: Node, prefix: number[] = []): number[] | null => {
+			if (n.type === 'leaf') return n.buffer.id === buf.id ? prefix : null;
+			for (let i = 0; i < n.children.length; i++) {
+				const p = pathOf(n.children[i], [...prefix, i]);
+				if (p) return p;
+			}
+			return null;
+		};
+		const there = tree ? pathOf(tree as Node) : null;
+		if (there) {
+			store.focusedLeafPath = { ...store.focusedLeafPath, [pos]: there };
+			store.flash(pos);
+			return;
+		}
+		// 'v' is the side-by-side split here (`.split--v` = row; 'h' stacks).
+		store.splitFocused(buf, 'v');
+	}
+
+	// The merge-request review (`review:<id>`). From the ledger split beside
+	// a reader it takes the READER's leaf (docs/annotations-ledger-contract.org,
+	// "Review buffer") — the ledger stays, the review's "← reader" puts the
+	// reader back. Anywhere else it opens as an ordinary work buffer.
+	function openMergeRequestReview(id: string) {
+		const buf = { id: `review:${id}`, kind: 'review', label: 'review', kicker: id.slice(0, 8) };
+		if (shell.mode !== 'mobile') {
+			const pos = store.focusedSlot;
+			const tree = store.slotTrees[pos];
+			type Node = { type: 'leaf'; buffer: { id: string; kind: string } } | { type: 'split'; children: Node[] };
+			// The reader leaf whose split also holds an `annotations:` leaf.
+			const readerPath = (n: Node, prefix: number[]): number[] | null => {
+				if (n.type === 'leaf') return null;
+				const hasLedger = n.children.some((c) => c.type === 'leaf' && c.buffer.id.startsWith('annotations:'));
+				const r = n.children.findIndex((c) => c.type === 'leaf' && c.buffer.kind === 'reader');
+				if (hasLedger && r >= 0) return [...prefix, r];
+				for (let i = 0; i < n.children.length; i++) {
+					const p = readerPath(n.children[i], [...prefix, i]);
+					if (p) return p;
+				}
+				return null;
+			};
+			const path = tree ? readerPath(tree as Node, []) : null;
+			if (path) {
+				if (!store.openBuffers.some((b) => b.buffer.id === buf.id)) {
+					store.openBuffers = [...store.openBuffers, { className: 'work', buffer: buf }];
+				}
+				store.focusedLeafPath = { ...store.focusedLeafPath, [pos]: path };
+				store.setLeaf(pos, buf);
+				store.flash(pos);
+				return;
+			}
+		}
+		store.openBuffer({ className: 'work', buffer: buf });
 	}
 
 	function openLeader() {
@@ -1190,6 +1319,9 @@
 	const focusedBuffer = $derived(store.focusedBuffer());
 
 	const leaderOpen = $derived(prefixPath[0] === 'SPC');
+	$effect(() => {
+		shellKeys.leaderPending = leaderOpen;
+	});
 
 	const currentLeaderNode = $derived.by<LeaderNode | null>(() => {
 		if (!leaderOpen) return null;
@@ -1484,6 +1616,8 @@
 				openChat();
 				app.openSavedChats();
 			}}
+			notifications={{ asks: notif.counts.acts, fresh: notif.counts.activity_count }}
+			onOpenNotifications={openNotifications}
 			searchRows={app.searchHistory.map((e) => ({
 				key: entryKey(e),
 				kind: e.kind,
@@ -1831,6 +1965,15 @@
 					</span>
 				{/if}
 			{/if}
+			<button
+				class="pill pill--btn pill--notif"
+				class:pill--notif-zero={notifZero}
+				class:pill--notif-asks={notif.counts.acts > 0}
+				onclick={openNotifications}
+				title="Notifications — what is for you: asks that need an act, and the activity kinds you chose in Settings › Notifications · SPC b o n"
+				aria-label="Notifications"
+				data-tour="ml-notifications"
+			>🔔 {notif.counts.acts} ask{notif.counts.acts === 1 ? '' : 's'}{#if notif.counts.activity_count}&nbsp;· <span class="pill__new">{notif.counts.activity_count} new</span>{/if}</button>
 			{#if app.engineBranch}
 				<span class="ml__seg ml__branch" title="Git branch the engine is running from">{app.engineBranch}</span>
 			{/if}
@@ -2844,6 +2987,17 @@
 		.pill--act-live .act-ind { animation: none; }
 	}
 	/* Agent services pill + popover (twin of the drawer section). */
+	.pill--notif {
+		color: var(--orange);
+		border-color: rgba(226, 164, 120, 0.5);
+	}
+	.pill--notif-zero {
+		color: var(--base5);
+		border-color: var(--panel-border);
+	}
+	.pill__new {
+		color: var(--cyan);
+	}
 	.agent-pill-wrap {
 		position: relative;
 		display: inline-flex;

@@ -68,6 +68,12 @@ pub struct RelaySets {
     /// See `docs/nip42-relay-auth-plan.org`.
     #[serde(default)]
     pub auth: Vec<String>,
+    /// Bulk-trusted relays: a publish of more than
+    /// `network::BULK_CONFIRM_EVENTS` events whose relays are all in this
+    /// set goes out without the "are you sure" step. Opt-in per relay,
+    /// from the bulk confirm's second yes or the relays screen.
+    #[serde(default)]
+    pub bulk: Vec<String>,
     /// Search relays — a per-relay flag like read/write. A search relay
     /// joins the read set for every query intent whose kinds it serves
     /// (see `search_kinds`); with no kinds listed it serves any kind.
@@ -374,6 +380,7 @@ impl RelaySets {
         self.publish = normalize_dedup(&self.publish);
         self.broadcast = normalize_dedup(&self.broadcast);
         self.auth = normalize_dedup(&self.auth);
+        self.bulk = normalize_dedup(&self.bulk);
         self.search = normalize_dedup(&self.search);
         self.legacy_indexer = normalize_dedup(&self.legacy_indexer);
         for s in &mut self.named {
@@ -414,8 +421,15 @@ impl RelaySets {
     }
 
     /// Every membership list `set_active` walks when parking/unparking.
-    pub const MEMBERSHIP_SETS: &'static [&'static str] =
-        &["general", "fetch", "publish", "broadcast", "auth", "search"];
+    pub const MEMBERSHIP_SETS: &'static [&'static str] = &[
+        "general",
+        "fetch",
+        "publish",
+        "broadcast",
+        "auth",
+        "search",
+        "bulk",
+    ];
 
     /// Park (`active=false`) or unpark (`active=true`) a relay.
     /// Deactivating strips `url` from every working set and records the
@@ -471,6 +485,7 @@ impl RelaySets {
             "publish" => Some(&self.publish),
             "broadcast" => Some(&self.broadcast),
             "auth" => Some(&self.auth),
+            "bulk" => Some(&self.bulk),
             "search" => Some(&self.search),
             _ => None,
         }
@@ -483,6 +498,7 @@ impl RelaySets {
             "publish" => Ok(&mut self.publish),
             "broadcast" => Ok(&mut self.broadcast),
             "auth" => Ok(&mut self.auth),
+            "bulk" => Ok(&mut self.bulk),
             "search" => Ok(&mut self.search),
             other => Err(RelayStoreError::UnknownSet(other.to_string())),
         }

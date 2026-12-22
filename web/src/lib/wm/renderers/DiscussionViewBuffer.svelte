@@ -6,9 +6,11 @@
 	import CommentThread from '$lib/components/CommentThread.svelte';
 	import ReplyBox from '$lib/components/ReplyBox.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
-	import RichContent from '$lib/components/RichContent.svelte';
+	import EventContent from '$lib/components/EventContent.svelte';
 	import { countThread, flattenThread, type ThreadNode } from '$lib/discussions/thread';
 	import { prefetchAuthors } from '$lib/discussions/authors.svelte';
+	import AnnotationCard from '$lib/components/AnnotationCard.svelte';
+	import HighlightCapture from '$lib/components/HighlightCapture.svelte';
 
 	let { buffer }: { buffer: Buffer } = $props();
 	const store = getActiveStore();
@@ -42,6 +44,25 @@
 	let threadOpen = $state(false);
 	let threadLoading = $state(false);
 	let threadError = $state<string | null>(null);
+	// A highlight's attached events (highlights/attached): annotations —
+	// kind-30041s parented on it, the highlighter's first — and its comments.
+	let annotations = $state<api.DiscussionEvent[]>([]);
+	let attachedLoaded = $state(false);
+	// Bumped after a highlight is captured inside an annotation → cards re-read.
+	let annVersion = $state(0);
+	function annotationCoord(a: api.DiscussionEvent): string {
+		return `${a.kind}:${a.pubkey}:${a.tags.find((t) => t[0] === 'd')?.[1] ?? ''}`;
+	}
+	// Highlight capture inside an annotation: its coordinate → its text, pinned
+	// to the exact version shown.
+	function annotationContentFor(addr: string): { content: string; eventId?: string } | null {
+		const a = annotations.find((x) => annotationCoord(x) === addr);
+		return a ? { content: a.content, eventId: a.id } : null;
+	}
+
+	// Kinds the reader opens by coordinate (`reader:kind:pubkey:d`) — the
+	// rest go to the slim doc view.
+	const READER_KINDS = new Set([30040, 30041, 30023, 30818, 30817]);
 
 	const ROOT_KIND_LABEL: Record<number, string> = {
 		1: 'note',
@@ -149,6 +170,9 @@
 				error = 'Comment not found locally or on your relays.';
 			} else {
 				event = ev;
+				annotations = [];
+				attachedLoaded = false;
+				if (ev.kind === 9802) void loadAttached(ev);
 			}
 		} catch (e) {
 			error = api.errorMessage(e);
@@ -221,9 +245,10 @@
 			const kind = parseInt(parts[0], 10);
 			const pubkey = parts[1];
 			const d_tag = parts.slice(2).join(':');
-			// A publication or a long-form document reads in the reader
-			// (tools sheet, highlights drawer); anything else the doc view.
-			if (kind === 30040 || kind === 30023 || kind === 30818 || kind === 30817) {
+			// A publication, a section or a long-form document reads in the
+			// reader (toolbar, tools sheet, highlights drawer); anything else
+			// the doc view.
+			if (READER_KINDS.has(kind)) {
 				store.openBuffer({
 					className: 'work',
 					buffer: {
@@ -272,8 +297,9 @@
 			const kind = parseInt(parts[0], 10);
 			const pubkey = parts[1];
 			const d_tag = parts.slice(2).join(':');
-			// 30040 → reader; other addressables → the canonical doc view.
-			const isPub = kind === 30040;
+			// Publications, sections and long-form → reader; other
+			// addressables → the canonical doc view.
+			const isPub = READER_KINDS.has(kind);
 			store.openBuffer({
 				className: 'work',
 				buffer: {
@@ -293,6 +319,46 @@
 					kicker: 'highlighted'
 				}
 			});
+		}
+	}
+
+	// A highlight's annotations + comment thread, from the local store —
+	// shown as the view's own sections, no "Pull thread" step.
+	async function loadAttached(ev: NostrEvent) {
+		try {
+			const r = (await api.highlightsAttached([ev.id])).items[ev.id];
+			if (event?.id !== ev.id) return; // navigated away meanwhile
+			annotations = r?.annotations ?? (r?.annotation ? [r.annotation] : []);
+			applyThreads(r?.comments ?? []);
+			const authors = new Set(annotations.map((a) => a.pubkey));
+			if (authors.size > 0) prefetchAuthors([...authors]);
+		} catch (e) {
+			threadError = api.errorMessage(e);
+		} finally {
+			attachedLoaded = true;
+		}
+	}
+
+	// Comments from relays (engine-gated: a confirm in Confirm mode).
+	async function refreshHighlightFromRelays() {
+		if (!event || threadLoading) return;
+		threadLoading = true;
+		threadError = null;
+		try {
+			const fresh = await api.getDiscussionList({
+				eventIds: [event.id],
+				kinds: [1111],
+				limit: 500,
+				threaded: true,
+				policy: 'fetch_always',
+				bypassOffline: true
+			});
+			applyThreads(fresh.threads ?? []);
+			await loadAttached(event);
+		} catch (e) {
+			threadError = api.errorMessage(e);
+		} finally {
+			threadLoading = false;
 		}
 	}
 
@@ -381,6 +447,10 @@
 	// Post-success refresh: local-only — the engine ingested the new comment
 	// before responding, so the refetch already includes it.
 	async function refreshThreadLocal() {
+		if (event && isHighlight) {
+			await loadAttached(event);
+			return;
+		}
 		const root = threadRoot();
 		if (!root) return;
 		threadOpen = true;
@@ -439,6 +509,16 @@
 			app.pushToast('Raw event copied', 'success');
 		} catch {
 			app.pushToast("Couldn't copy raw event", 'error');
+		}
+	}
+
+	function copyContent(): void {
+		if (!event) return;
+		try {
+			navigator.clipboard?.writeText(event.content);
+			app.pushToast('Content copied', 'success');
+		} catch {
+			app.pushToast("Couldn't copy content", 'error');
 		}
 	}
 
@@ -525,9 +605,46 @@
 					</button>
 				{/if}
 			{:else}
-				<div class="dv-comment"><RichContent content={event.content} /></div>
+				<div class="dv-comment"><EventContent {event} /></div>
 			{/if}
-			{#if isComment || isHighlight}
+			{#if isHighlight}
+				<HighlightCapture getContent={annotationContentFor} onposted={() => annVersion++} />
+				<section class="dv-section" aria-label="Annotations">
+					<h3 class="dv-section__head">
+						Annotations <span class="dv-section__n">{annotations.length}</span>
+					</h3>
+					{#each annotations as a (a.id)}
+						<AnnotationCard annotation={a} own={a.pubkey === event.pubkey} version={annVersion} />
+					{:else}
+						<div class="dv-empty-thread">{attachedLoaded ? 'No annotations.' : 'Loading…'}</div>
+					{/each}
+				</section>
+				<section class="dv-section" aria-label="Comments">
+					<h3 class="dv-section__head">
+						Comments <span class="dv-section__n">{threadCount}</span>
+						<button
+							class="dv-section__act"
+							onclick={refreshHighlightFromRelays}
+							disabled={threadLoading}
+							title="Fetch comments on this highlight from relays"
+							>{threadLoading ? 'fetching…' : '↻ relays'}</button
+						>
+					</h3>
+					{#if threadError}
+						<div class="dv-error">{threadError}</div>
+					{/if}
+					{#if threadNodes.length > 0}
+						<CommentThread nodes={threadNodes} replyable onposted={refreshThreadLocal} />
+					{:else}
+						<div class="dv-empty-thread">{attachedLoaded ? 'No comments yet.' : 'Loading…'}</div>
+					{/if}
+					<ReplyBox
+						root={{ event_id: event.id, kind: 9802, pubkey: event.pubkey }}
+						placeholder="Comment on this highlight…"
+						onposted={refreshThreadLocal}
+					/>
+				</section>
+			{:else if isComment}
 				<button class="dv-action" onclick={pullThread} disabled={threadLoading}>
 					{threadLoading
 						? 'Pulling thread…'
@@ -572,21 +689,13 @@
 					</div>
 				{/if}
 				<!-- The social reply box (worksheet C4): replying to a comment
-				     threads under it; commenting on a highlight roots at the
-				     9802 itself (worksheet A7). -->
-				{#if isComment}
-					<ReplyBox
-						parent={event as api.DiscussionEvent}
-						placeholder="Reply to this comment…"
-						onposted={refreshThreadLocal}
-					/>
-				{:else}
-					<ReplyBox
-						root={{ event_id: event.id, kind: 9802, pubkey: event.pubkey }}
-						placeholder="Comment on this highlight…"
-						onposted={refreshThreadLocal}
-					/>
-				{/if}
+				     threads under it. A highlight's box sits in its Comments
+				     section above (roots at the 9802, worksheet A7). -->
+				<ReplyBox
+					parent={event as api.DiscussionEvent}
+					placeholder="Reply to this comment…"
+					onposted={refreshThreadLocal}
+				/>
 			{/if}
 		</div>
 
@@ -595,13 +704,24 @@
 				Raw event
 				<button
 					class="dv-raw-copy"
-					title="Copy raw event JSON"
+					title="Copy the whole event as JSON"
 					onclick={(e) => {
 						e.preventDefault();
 						e.stopPropagation();
 						copyRaw();
-					}}>copy</button
+					}}>copy event</button
 				>
+				{#if event.content}
+					<button
+						class="dv-raw-copy"
+						title="Copy the event's content field"
+						onclick={(e) => {
+							e.preventDefault();
+							e.stopPropagation();
+							copyContent();
+						}}>copy content</button
+					>
+				{/if}
 			</summary>
 			<pre class="dv-raw-pre">{JSON.stringify(event, null, 2)}</pre>
 		</details>
@@ -750,6 +870,43 @@
 		color: var(--base5);
 	}
 
+	.dv-section {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding-top: 10px;
+		border-top: 1px solid var(--panel-border);
+	}
+	.dv-section__head {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		margin: 0;
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		font-weight: normal;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		color: var(--base6);
+	}
+	.dv-section__n {
+		color: var(--base5);
+	}
+	.dv-section__act {
+		margin-left: auto;
+		font: inherit;
+		text-transform: none;
+		letter-spacing: 0;
+		padding: 2px 8px;
+		color: var(--base5);
+		background: transparent;
+		border: 1px solid var(--panel-border);
+		border-radius: var(--r-sm);
+		cursor: pointer;
+	}
+	.dv-section__act:hover:not(:disabled) {
+		color: var(--fg);
+	}
 	.dv-thread-wrap {
 		display: flex;
 		flex-direction: column;

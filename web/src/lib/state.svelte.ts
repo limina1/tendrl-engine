@@ -50,8 +50,8 @@ import type {
 	ButtonLabels,
 	EditorInsertMode,
 	ComposeDefaultMode,
-	ImportPage,
 	DocumentFile,
+	DocPageResult,
 	EmbeddingStatusResponse,
 	NetworkStatus,
 	NetworkMode,
@@ -100,6 +100,8 @@ export type BroadcastModalState = {
 	coord?: string;
 	id?: string;
 	title: string | null;
+	/** Open straight in delete mode (the event menu's Delete…). */
+	mode?: 'broadcast' | 'delete';
 };
 
 export type AgentServicesModalState = {
@@ -114,7 +116,8 @@ import { tagFromStored, wireTag } from '$lib/types';
 
 /** What the composer was opened to edit from an event menu. */
 export type ComposeEdit = {
-	mode: 'section' | 'publication' | 'atomic';
+	/** `note`: one 30041 alone (Edit section), its body kept whole. */
+	mode: 'section' | 'publication' | 'atomic' | 'note';
 	/** The edited event's author. */
 	owner: string;
 	/** The editor is that author — republish instead of fork + request. */
@@ -171,6 +174,65 @@ export type ModalNavEntry =
 	  };
 
 let _app: ReturnType<typeof _createAppState> | null = null;
+
+/** Payload that opens the "ask for notes" window. Same anchor shape as the
+ *  insertion composer: root = publication, parent = section (absent = the
+ *  index itself). */
+export type AnnotationRequestOpen = {
+	/** Preset mode when a door hands over. */
+	output?: 'notes' | 'kasten' | 'vocabulary' | 'ask';
+	root: string;
+	rootTitle?: string | null;
+	parent?: string;
+	parentTitle?: string | null;
+	parentEventId?: string;
+	roots?: { coord: string; title: string | null }[];
+	/** Selection excerpt the ask is about. */
+	context?: string;
+	/** The anchored section's full source content, when the opener has it
+	 *  (the capture card, the event menu). The vocabulary output renders it
+	 *  word by word for marking; absent, the window fetches the parent. */
+	content?: string;
+	/** Hand-answer mode: the open request being answered here (from the
+	 *  request card's "answer it yourself"). The window opens in answer mode. */
+	answer?: api.AnnotationRequest;
+};
+
+/** Payload that opens the relink modal: the publication and the definition
+ *  coordinates whose terms get wrapped as `{{ref:…}}` in its sections. */
+export type RelinkOpen = {
+	root: string;
+	rootTitle?: string | null;
+	definitions: string[];
+	/** Coordinates already in the signer's glossary bundle (prefills the
+	 *  per-definition glossary checkboxes). */
+	promoted?: string[];
+};
+
+/** Payload that opens the insertion composer. */
+export type InsertionComposerOpen = {
+	/** Publication coordinate (30040:pk:d) — or a standalone note's own
+	 *  30041 coordinate when it lives in no index. */
+	root: string;
+	rootTitle?: string | null;
+	/** Section coordinate; absent = attach to the index itself. */
+	parent?: string;
+	parentTitle?: string | null;
+	parentEventId?: string;
+	/** Alternative roots when the door found several containing indexes. */
+	roots?: { coord: string; title: string | null }[];
+	placement?: 'attach' | 'before' | 'after';
+	/** Selection excerpt → the `context` tag. */
+	context?: string;
+	/** The annotation request this note answers (its coordinate → the
+	 *  `request` tag; the pointer marks a signed request answered). */
+	request?: string;
+	requestTitle?: string;
+	/** A note in reply: the annotation (coordinate) it answers → the
+	 *  `reply_to` field / `q` tag; the composer shows "↩ in reply to …". */
+	replyTo?: string;
+	replyToTitle?: string | null;
+};
 
 export function createAppState() {
 	if (_app) return _app;
@@ -607,6 +669,50 @@ function _createAppState() {
 	// close — durable text lives in the store, not the component).
 	let highlightDraft: { source: string; text: string; annotation: string; context: string } | null = $state(null);
 
+	// --- Insertion composer (NKBIP-01 insertions) ---
+	// Opened from the event menu's Annotate action (a section's ⋮, the M
+	// menu) or a capture card; rendered by InsertionComposerModal in +layout.
+	// `root` is the publication coordinate; `parent` the section (omit = the
+	// index itself). `roots` offers a choice when the door had several
+	// containing publications to pick from.
+	let insertionComposer: InsertionComposerOpen | null = $state(null);
+	// The composer's unpublished draft (title/body/placement) — same memory
+	// discipline as the highlighter: written on close, cleared by publish.
+	let insertionDraft: { title: string; content: string; format: string; placement: string } | null = $state(null);
+	// The publication a reader had open when it launched the event menu —
+	// lets Annotate on a section know its root without a containing-index
+	// lookup. Set by ReaderBuffer before opening, cleared with the modal.
+	let eventModalRoot: { coord: string; title: string | null } | null = $state(null);
+	// Bumped after an insertion publishes so an open reader re-reads its
+	// loaded annotations (local store — no relay round trip).
+	let insertionsVersion = $state(0);
+
+	// --- Annotations table ↔ reader hooks (docs/annotations-table-contract.org) ---
+	// A card's anchor chip asks the reader showing `root` to scroll to
+	// `addr`. The nonce makes a repeat of the same jump observable; the
+	// reader remembers the nonce it last applied (module-scope, not state).
+	let readerJump: { root: string; addr: string; nonce: number } | null = $state(null);
+	// Hovering a table card lights its anchor section in the reader
+	// (`.anchor-hot` + the "N cards →" tip). null clears.
+	let hoverAnchor: { root: string; addr: string; count: number } | null = $state(null);
+	// The ledger reveals one row (expand + cursor + scroll) — a signal from
+	// a reader card's "≡ row": root + id (a coordinate, an `818:<id>`, or a
+	// request id) + nonce, applied once by the open ledger buffer.
+	let revealAnnotation: { root: string; id: string; nonce: number } | null = $state(null);
+
+	// --- Annotate mode + the request window ---
+	// Like highlight mode, but the selection (or an event's menu) opens the
+	// "ask for notes" window instead of a highlight card. No identity needed:
+	// a request is a local record first (src/requests.rs).
+	let annotateMode = $state(false);
+	let annotationRequest: AnnotationRequestOpen | null = $state(null);
+	let requestsVersion = $state(0);
+	// --- Relink (vocabulary definitions → `{{ref}}`s in the text) ---
+	// The modal is portaled (+layout), so a finished relink reaches the
+	// reader as a signal: root + nonce, applied once (the readerJump idiom).
+	let relink: RelinkOpen | null = $state(null);
+	let relinkDone: { root: string; nonce: number } | null = $state(null);
+
 	// --- Generic event composer modal (kind templates) ---
 	// Set by the M-x `tendrl-compose-event` command, optionally preselecting
 	// a template; rendered by EventComposerModal in +layout. The draft is
@@ -778,9 +884,13 @@ function _createAppState() {
 
 	// --- Document import ---
 	let documentFiles: DocumentFile[] = $state([]);
-	let importPages: ImportPage[] = $state([]);
-	let importFilename = $state('');
+	/** Document pages the last semantic search matched (KB tab). */
+	let docHits: DocPageResult[] = $state([]);
 	let importLoading = $state(false);
+	/** The last document opened as a publication: its title + the converter's
+	 *  report, for the import view's details list. */
+	let importPublicationResult: { filename: string; title: string; report: api.ImportReport } | null =
+		$state(null);
 
 	// --- Ignore list ---
 	let ignoredCount = $state(0);
@@ -3148,11 +3258,12 @@ function _createAppState() {
 		openDocument(kind, pubkey, d_tag, short);
 	}
 
-	/** Long-form kinds read in the publication reader, as a one-section
-	 *  document — the same tools sheet (highlight / annotate modes,
-	 *  highlights drawer with who highlighted, comments, broadcast) and the
-	 *  same buffer identity (`reader:kind:pubkey:d`) the feed opens. */
-	const READER_LONGFORM_KINDS = new Set([30023, 30818, 30817]);
+	/** Long-form kinds — and a lone 30041 section — read in the publication
+	 *  reader, as a one-section document: the same toolbar and tools sheet
+	 *  (highlight / annotate modes, highlights drawer with who highlighted,
+	 *  comments, broadcast) and the same buffer identity
+	 *  (`reader:kind:pubkey:d`) the feed opens. */
+	const READER_LONGFORM_KINDS = new Set([30041, 30023, 30818, 30817]);
 
 	/** Open an addressable that isn't a 30040: long-form in the reader,
 	 *  anything else in the slim doc view. `marker` is a `highlight=…` /
@@ -3294,14 +3405,7 @@ function _createAppState() {
 			const searchPubkeys = [...new Set(resp.results.map(r => r.author))];
 			api.prefetchProfiles(searchPubkeys);
 
-			if (resp.doc_results && resp.doc_results.length > 0) {
-				importPages = resp.doc_results.map(d => ({
-					page_num: d.page_num,
-					title: d.title ?? `${d.filename} p.${d.page_num}`,
-					content: d.content
-				}));
-				importFilename = resp.doc_results[0].filename;
-			}
+			docHits = resp.doc_results ?? [];
 
 			if (docMode === 'empty') {
 				const pubs = resp.results.filter(r => r.kind === 30040 && r.addr);
@@ -3664,6 +3768,35 @@ function _createAppState() {
 			owner: ev.pubkey,
 			own: !!me && ev.pubkey === me,
 			baseId: ev.id,
+			title
+		};
+		navigateToCompose();
+	}
+
+	/** Open the composer on one section alone (Edit section): only that
+	 *  30041 in the pool, its title as the level-1 heading and its content
+	 *  whole — headings inside it stay content, never new sections. Type
+	 *  reads Notes; Sign sends just this event to section-edit (own →
+	 *  republish in place, someone else's → fork + kind-818). `index` is
+	 *  the publication it was opened from, when known (placement only). */
+	function editSectionInComposer(ev: api.AttachedEvent, index?: api.AttachedEvent | null) {
+		const me = identityStatus?.pubkey ?? '';
+		clearComposePool();
+		const format = tagOf(ev, 'm') ?? DEFAULT_COMPOSE_FORMAT;
+		const head = format === 'text/org' ? '* ' : format === 'text/markdown' ? '# ' : '= ';
+		const title = tagOf(ev, 'title') ?? tagOf(ev, 'd') ?? '';
+		seedDraftMetadata(title, editableTags(ev.tags));
+		composeKind = 30041;
+		composeNotes = true;
+		composeFormat = format;
+		composeAtomicBody = `${head}${title}\n\n${ev.content}`;
+		composeAtomicSeeded = true;
+		composeEdit = {
+			mode: 'note',
+			owner: ev.pubkey,
+			own: !!me && ev.pubkey === me,
+			baseId: ev.id,
+			indexCoord: index && index.kind === 30040 ? coordOf(index) : undefined,
 			title
 		};
 		navigateToCompose();
@@ -4178,6 +4311,31 @@ function _createAppState() {
 		}
 	}
 
+	// Destructive-but-local maintenance: drop the vector index / the
+	// downloaded model to reclaim disk. The engine refuses (400) while an
+	// embed pass runs; the toast carries that message.
+	let embeddingDeleting = $state<'index' | 'model' | null>(null);
+	async function handleDeleteEmbedding(what: 'index' | 'model') {
+		if (embeddingDeleting) return;
+		embeddingDeleting = what;
+		try {
+			const r =
+				what === 'index' ? await api.deleteEmbeddingIndex() : await api.deleteEmbeddingModel();
+			embeddingStatus = r;
+			const mb = ((r.freed_bytes ?? 0) / (1024 * 1024)).toFixed(1);
+			pushToast(
+				what === 'index'
+					? `Embedding index deleted (${mb} MB freed).`
+					: `Embedding model deleted (${mb} MB freed).`,
+				'success'
+			);
+		} catch (e) {
+			pushToast(api.errorMessage(e, `Delete ${what} failed`), 'error', 6000);
+		} finally {
+			embeddingDeleting = null;
+		}
+	}
+
 	async function handleReindexEmbeddings() {
 		embeddingSyncing = true;
 		const pollInterval = setInterval(async () => {
@@ -4354,70 +4512,90 @@ function _createAppState() {
 		try {
 			const resp = await api.listDocuments();
 			documentFiles = resp.files;
-			importPages = [];
-			importFilename = '';
 		} catch (e) {
 			console.error('List documents failed:', e);
 		}
 	}
 
-	async function handleImportFile(file: File) {
+	/** Seed the composer with an imported publication: one AsciiDoc section
+	 *  per TOC entry at its level (2 = section, 3 = nested), the 30040 tags
+	 *  in the tags panel. Nothing is stored or signed — Sign is the usual
+	 *  local snapshot. */
+	function openImportInComposer(result: api.ImportedPublication) {
+		clearComposePool();
+		for (const sec of result.sections) {
+			addToPool(
+				{
+					title: sec.title,
+					content: sec.content,
+					tags: [],
+					original_content: sec.content,
+					origin: 'import' as const,
+					level: sec.level
+				},
+				{ compose: true }
+			);
+		}
+		// The title is the composer's own H1 (emitted as the `title` tag at
+		// publish) — keep it out of the tags panel.
+		const tags: TagEntry[] = result.tags
+			.filter(([name]) => name !== 'title')
+			.map(([name, value]) => ({ name, value }));
+		seedDraftMetadata(result.title, tags);
+		composeKind = 30040;
+		composeNotes = false;
+		composeFormat = result.format || 'text/asciidoc';
+		composeAtomicBody = '';
+		composeAtomicSeeded = false;
+		navigateToCompose();
+	}
+
+	/** One-line summary of an import report for the toast. */
+	function importReportSummary(result: api.ImportedPublication): string {
+		const r = result.report;
+		const parts = [`Imported ${result.sections.length} section${result.sections.length === 1 ? '' : 's'}`];
+		if (r.notes_inlined || r.notes_kept) parts.push(`${r.notes_inlined} notes inline, ${r.notes_kept} kept`);
+		const skipped = r.dropped_items.length + r.images_skipped;
+		if (skipped) parts.push(`${skipped} item${skipped === 1 ? '' : 's'} skipped`);
+		if (r.unresolved_links.length) parts.push(`${r.unresolved_links.length} unresolved links`);
+		return parts.join(' · ');
+	}
+
+	/** Convert a document engine-side and open it in the composer: an upload
+	 *  (saved to the documents folder) or a file already there (its name). */
+	async function handleImportPublication(source: File | string, split: api.ImportSplit = 'auto'): Promise<boolean> {
+		if (importLoading) return false;
 		importLoading = true;
+		const filename = typeof source === 'string' ? source : source.name;
 		try {
-			const resp = await api.importDocument(file);
-			importFilename = resp.filename;
-			importPages = resp.pages;
-			handleListDocuments();
+			const result = await api.importPublication(source, split);
+			importPublicationResult = { filename, title: result.title, report: result.report };
+			openImportInComposer(result);
+			pushToast(importReportSummary(result), 'success', 5000);
+			void handleListDocuments();
+			return true;
 		} catch (e) {
-			console.error('Import failed:', e);
+			pushToast(`Import failed: ${api.errorMessage(e)}`, 'error', 6000);
+			return false;
 		} finally {
 			importLoading = false;
 		}
 	}
 
-	async function handleParseDocument(filename: string) {
-		importLoading = true;
+	function handleOpenDocument(filename: string) {
+		return handleImportPublication(filename);
+	}
+
+	async function handleDeleteDocument(name: string) {
 		try {
-			const resp = await api.parseDocument(filename);
-			importFilename = resp.filename;
-			importPages = resp.pages;
+			await api.deleteDocument(name);
+			documentFiles = documentFiles.filter((f) => f.name !== name);
+			docHits = docHits.filter((h) => h.filename !== name);
+			pushToast(`Deleted ${name}`, 'success');
 		} catch (e) {
-			console.error('Parse failed:', e);
-		} finally {
-			importLoading = false;
+			pushToast(api.errorMessage(e, `Delete ${name} failed`), 'error', 6000);
 		}
-	}
-
-	function handleImportPageToContext(page: ImportPage) {
-		addToPool({
-			title: page.title ?? `Page ${page.page_num}`,
-			content: page.content,
-			tags: [{ name: 'source', value: importFilename }, { name: 'page', value: String(page.page_num) }],
-			original_content: page.content,
-			origin: 'import' as const
-		}, { context: true });
-		// Import pages are literals: the page text itself goes up.
-		const item = items.find((e) => e.origin === 'import' && e.in_context && e.content === page.content);
-		if (item) void setContextMembership(item, true);
-	}
-
-	function handleImportPageToCompose(page: ImportPage) {
-		addToPool({
-			title: page.title ?? `Page ${page.page_num}`,
-			content: page.content,
-			tags: [{ name: 'source', value: importFilename }, { name: 'page', value: String(page.page_num) }],
-			original_content: page.content,
-			origin: 'import' as const
-		}, { compose: true });
-		if (docMode !== 'compose') navigateToCompose();
-	}
-
-	function handleImportPagesToContext(pages: ImportPage[]) {
-		for (const page of pages) handleImportPageToContext(page);
-	}
-
-	function handleImportPagesToCompose(pages: ImportPage[]) {
-		for (const page of pages) handleImportPageToCompose(page);
+		void handleListDocuments();
 	}
 
 	// ===================== Fetch =====================
@@ -4672,6 +4850,11 @@ function _createAppState() {
 		onProfile?: (pubkey: string) => void;
 		onCompose?: () => void;
 		onDiscussion?: (event_id: string, kind: number) => void;
+		/** Open the merge-request review buffer (`review:<818 id>`). */
+		onMergeRequestReview?: (id: string) => void;
+		/** Open (or focus) the annotations ledger for a publication root —
+		 *  the same door as the reader's Tools → table. */
+		onAnnotationsTable?: (root: string) => void;
 		/** Open an arbitrary reader buffer by its id. Used when the id
 		 *  needs to carry a marker (`?focus_comment=`, `?highlight=`)
 		 *  that the structured handlers above can't express. */
@@ -4689,6 +4872,14 @@ function _createAppState() {
 		onHome?: () => void;
 	};
 	let navHandlers: NavigationHandlers | null = null;
+
+	/** The merge-request review — a work buffer per 818 (`review:<id>`);
+	 *  the page owns the buffer store, so it goes through the nav handlers
+	 *  like a publication does. */
+	function openMergeRequestReview(id: string) {
+		if (navHandlers?.onMergeRequestReview) navHandlers.onMergeRequestReview(id);
+		else pushToast('Open the workbench to review a merge request', 'info');
+	}
 
 	function setNavigationHandlers(h: NavigationHandlers | null) {
 		navHandlers = h;
@@ -5590,6 +5781,52 @@ function _createAppState() {
 		get highlightDraft() { return highlightDraft; },
 		set highlightDraft(v: { source: string; text: string; annotation: string; context: string } | null) { highlightDraft = v; },
 
+		// Insertion composer
+		get insertionComposer() { return insertionComposer; },
+		set insertionComposer(v: InsertionComposerOpen | null) { insertionComposer = v; },
+		get insertionDraft() { return insertionDraft; },
+		set insertionDraft(v: { title: string; content: string; format: string; placement: string } | null) { insertionDraft = v; },
+		get eventModalRoot() { return eventModalRoot; },
+		set eventModalRoot(v: { coord: string; title: string | null } | null) { eventModalRoot = v; },
+		get insertionsVersion() { return insertionsVersion; },
+		bumpInsertions() { insertionsVersion += 1; },
+
+		// Annotations table ↔ reader
+		get readerJump() { return readerJump; },
+		requestReaderJump(root: string, addr: string) {
+			readerJump = { root, addr, nonce: (readerJump?.nonce ?? 0) + 1 };
+		},
+		get revealAnnotation() { return revealAnnotation; },
+		/** Make sure the ledger is open on `root` (the page's handler splits
+		 *  or focuses it, as Tools → table does), then reveal the row. */
+		requestRevealAnnotation(root: string, id: string) {
+			navHandlers?.onAnnotationsTable?.(root);
+			revealAnnotation = { root, id, nonce: (revealAnnotation?.nonce ?? 0) + 1 };
+		},
+		get hoverAnchor() { return hoverAnchor; },
+		setHoverAnchor(v: { root: string; addr: string; count: number } | null) {
+			// Same target → no write (a hover effect re-firing must not churn).
+			if (v && hoverAnchor && v.root === hoverAnchor.root && v.addr === hoverAnchor.addr && v.count === hoverAnchor.count) return;
+			hoverAnchor = v;
+		},
+
+		// Annotate mode
+		get annotateMode() { return annotateMode; },
+		toggleAnnotateMode() { annotateMode = !annotateMode; },
+		setAnnotateMode(on: boolean) { annotateMode = on; },
+		get annotationRequest() { return annotationRequest; },
+		set annotationRequest(v: AnnotationRequestOpen | null) { annotationRequest = v; },
+		get requestsVersion() { return requestsVersion; },
+		bumpRequests() { requestsVersion += 1; },
+
+		// Relink
+		get relink() { return relink; },
+		set relink(v: RelinkOpen | null) { relink = v; },
+		get relinkDone() { return relinkDone; },
+		markRelinkDone(root: string) {
+			relinkDone = { root, nonce: (relinkDone?.nonce ?? 0) + 1 };
+		},
+
 		// Generic event composer modal
 		get eventComposer() { return eventComposer; },
 		set eventComposer(v: { template?: string; prefill?: EventComposerPrefill } | null) { eventComposer = v; },
@@ -5666,6 +5903,7 @@ function _createAppState() {
 		get embeddingStatus() { return embeddingStatus; },
 		get embeddingSyncing() { return embeddingSyncing; },
 		get embeddingDownloading() { return embeddingDownloading; },
+		get embeddingDeleting() { return embeddingDeleting; },
 		get fetchingSections() { return fetchingSections; },
 
 		// Network
@@ -5687,8 +5925,8 @@ function _createAppState() {
 
 		// Document import
 		get documentFiles() { return documentFiles; },
-		get importPages() { return importPages; },
-		get importFilename() { return importFilename; },
+		get docHits() { return docHits; },
+		get importPublicationResult() { return importPublicationResult; },
 		get importLoading() { return importLoading; },
 
 		// Ignore list
@@ -5792,6 +6030,7 @@ function _createAppState() {
 		handleSearchViaRelays,
 		searchFor,
 		openSearchFor,
+		openMergeRequestReview,
 		get searchSeed() { return searchSeed; },
 		get searchLastQuery() { return searchLastQuery; },
 		pushHistoryEntry,
@@ -5844,6 +6083,7 @@ function _createAppState() {
 		handleDownloadEmbeddingModel,
 		handleFetchSections,
 		handleReindexEmbeddings,
+		handleDeleteEmbedding,
 		handleSetEmbedKinds,
 		handleSetAutoEmbed,
 		refreshEmbeddingStatus,
@@ -5856,12 +6096,10 @@ function _createAppState() {
 		handleViewIgnored,
 		handleUnignore,
 		handleListDocuments,
-		handleImportFile,
-		handleParseDocument,
-		handleImportPageToContext,
-		handleImportPageToCompose,
-		handleImportPagesToContext,
-		handleImportPagesToCompose,
+		handleImportPublication,
+		openImportInComposer,
+		handleOpenDocument,
+		handleDeleteDocument,
 		handleFetchAuthors,
 		handleFetchFromRelay,
 		refreshChat,
@@ -5901,6 +6139,7 @@ function _createAppState() {
 		seedDraftMetadata,
 		editPublicationInComposer,
 		editAtomicInComposer,
+		editSectionInComposer,
 		reorderComposeSection,
 		previewDraft,
 

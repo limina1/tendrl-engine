@@ -1,6 +1,6 @@
 #+TITLE: Insertions, the Context Set & the Assistant — Design & Implementation Plan
 #+DATE: 2026-09-16
-#+STATUS: PLAN (branch design/insertions-context)
+#+STATUS: PLAN (branch design/insertions-context; Phase 5b on feat/annotations-table + feat/annot-track-{a..e})
 
 Three pieces of work that share one root cause — /reader-curated
 collections that are not yet official structure/ — and therefore one
@@ -91,6 +91,9 @@ never published. The table is *one* buffer kind (=annotations:<addr>=) with
 its own views — by section · by author · timeline · free; beside the reader
 or filling the window is the WM's split state, like any two buffers, not a
 mode of the table. Canvas: Table page (the same buffer in two arrangements).
+Frozen 2026-09-17 as [[file:annotations-table-contract.org][the Track 0
+contract]] (adds the /collective/ layout, the split-on-open, requests as
+badged cards, the D9 margin | inline preference); see Phase 5b.
 
 ** D8 — "Create annotation" is one form with three doors
 Section =⋮=, the =M= menu (anchored to the index = front matter), and a
@@ -256,86 +259,419 @@ Recipe: =docs/commands.org= "Bunker (NIP-46)".
       =<data_dir>/= (not the keyring) so boot reconnect works everywhere
 
 ** Phase 3 — Insertions                                                    :medium:
-- [ ] =src/publication/insertion.rs= (pure): =InsertionAnchor= parse /
+- [X] =src/publication/insertion.rs= (pure): =InsertionAnchor= parse /
       emit; =Placement::{Annotation, Before, After}=; promotion slot from
       =insert= + parent index position
-- [ ] =build_insertion_template= (=src/discussions.rs= neighbour);
+- [X] =build_insertion_template= (lives in =insertion.rs=, not =discussions.rs=) (=src/discussions.rs= neighbour);
       =POST /api/v1/insertions= + =/preview= (one builder, per the
       wire-preview pattern)
-- [ ] =load_insertions(root, authors)= — =#A= filter, *on demand* behind
+- [X] =load_insertions(root, authors)= — =#A= filter, *on demand* behind
       a reader action, Confirm-gated; never inside
       =stream_publication_tree= ([[file:zettel/decision-insertions-load-on-demand.org][decision]]);
       each result carries its anchor for the pointer
-- [ ] =fork_index(index, splice)= (pure): copy every tag verbatim, splice
+- [X] =fork_index(index, splice)= (pure): copy every tag verbatim, splice
       the =a= at the slot; same =d= if the logged-in author owns the
       index, else new =d= + =p= + =E= to the copied index (immediate
       source). =POST /api/v1/publication/fork= + =/preview= → the existing
       sign/publish path
-- [ ] =tools::propose_insertion= (ComposeWrite) and =promote_insertion=
+- [X] =tools::propose_insertion= (ComposeWrite) and =promote_insertion=
       (Publish)
-- [ ] =InsertionComposerModal= (clone =HighlightComposerModal=: modal-yield,
+- [X] =InsertionComposerModal= (clone =HighlightComposerModal=: modal-yield,
       wire preview): anchor chips, placement seg, title, body + format,
       optional context; doors = section =⋮=, =M= menu, capture-card /note/
       variant; "open in composer" hands an anchored compose item over
-- [ ] =load_insertions= takes a spell, not just =(root, authors)= — the
+- [ ] =load_insertions= takes a spell (the endpoint /returns/ the DSL of what it ran; taking one is Phase 5b work), not just =(root, authors)= — the
       reader's "load annotations" is the fixed spell =A:<root> k:30041=
       with the author filter from the intent modal
-- [ ] reader: *load annotations* action; loaded insertions render as
+- [X] reader: *load annotations* action; loaded insertions render as
       margin cards pointing at their anchor (D9: B structure; =sticky=
       skin behind an Appearance preference); below the no-gutter measure
       they fold into 44 px rows under the anchor (C); /promote/ opens the
       fork flow
-- [ ] search: insertions are 30041s — =has:A= / =A:<coord>= already work;
+- [X] search: insertions are 30041s — =has:A= / =A:<coord>= already work;
       verify =count:A= buckets
-- [ ] tests: anchor round-trip; discovery filter shape; promotion slot
+- [X] tests: anchor round-trip; discovery filter shape; promotion slot
       arithmetic; foreign promotion yields a derivative index
+- [X] *built 2026-09-16* (=feat/insertions=): engine round trip + tools
+      covered by =api::chat_api_tests::test_insertion_propose_load_and_promote=
+      and =publication::insertion::tests=; live on =:3131= (owner republish
+      lands the note in the TOC at its slot; duplicate refused; a stranger's
+      fork is a derivative with =p= + =E=; =count:A= buckets); GUI: load →
+      cards under their anchors, section menu → Annotate → composer → sign ·
+      keep local → card appears, sticky skin, 400 px fold. Recipe in
+      [[file:commands.org][commands.org]] ("Insertions"). Left open: "open in
+      composer" hand-off, the capture-card /note/ door.
+      Zettel: [[file:zettel/feat-insertions.org][feat-insertions]].
 
 ** Phase 4 — One catalog: the engine speaks MCP                            :medium:
-- [ ] MCP Streamable-HTTP endpoint on the engine (=/mcp=), token-gated
+- [X] MCP Streamable-HTTP endpoint on the engine (=/mcp=), token-gated
       like the mobile loopback; serves =tools::catalog()= filtered by
       =ToolPolicy=; =dispatch()= behind it
-- [ ] Confirm-mode gating applies to MCP calls exactly as to in-app
+- [X] Confirm-mode gating applies to MCP calls exactly as to in-app
       calls (=fetch_from_relays= raises the same intent)
-- [ ] =scripts/tendrl-mcp.py= → retired, or a ~30-line stdio→HTTP shim;
+- [X] =scripts/tendrl-mcp.py= → retired, or a ~30-line stdio→HTTP shim;
       =.mcp.json= / =claude mcp add --transport http=; =docs/commands.org=
       recipe
-- [ ] nostrdb mutex under agent fan-out: measure parallel tool calls;
+- [X] nostrdb mutex under agent fan-out: measure parallel tool calls;
       queue or bound if the read lock serializes badly
+- [X] *built 2026-09-17* (=feat/engine-mcp=): =src/mcp.rs= (=/mcp= +
+      =GET /api/v1/mcp=), =[mcp]= config (=enabled=, =token=), Settings → AI
+      tools shows the =claude mcp add= line with Copy; the Python script is
+      a stdio→HTTP shim. Tests =mcp::tests= (protocol, policy filter,
+      in-band errors, token mint, auth). Recipe in
+      [[file:commands.org][commands.org]] ("MCP").
+      Zettel: [[file:zettel/feat-mcp.org][feat-mcp]].
 
-** Phase 5 — The zettel bubble                                             :medium:
-- [ ] =POST /api/v1/derive/context= — engine assembles from an addr +
-      optional selection: the section, siblings, resolved refs, top-k
-      HNSW neighbours → =Vec<ContextEntry>=
-- [ ] =ClaudeProvider=: =output_config.format= support on =run_turn=
-      (structured outputs; model configurable — currently pinned to
-      Haiku 4.5 in =ClaudeProvider::new=)
-- [ ] =POST /api/v1/derive= — context + intent → one call → =ComposeState=
-      → insertion template(s) anchored at the source → =sign_as:
-      assistant= or =DraftStore= (per a request flag)
-- [ ] reader bubble: anchored overlay (reuse =RichContent= overlay
-      primitives), per-section accept / discard / open-in-composer;
-      generated output persisted /before/ render (buffers unmount on
-      switch); consult =feat-ui-patterns= — no browser dialogs
-- [ ] MCP parity: the same derive endpoint is a tool, so a terminal
-      agent can invoke it against a curated set
+** Phase 5 — The zettel bubble: requests + answers                         :medium:
+Reshaped 2026-09-17 ([[file:zettel/decision-requests-are-events.org][decision]]):
+tendrl never calls the model for this. A request is a local record the
+user's own agent reads over MCP; the answer is insertions. *Superseded
+2026-09-17* (branch =feat/requests-30041=, commits =4fef9b9= · =b38be9b= ·
+=925c217=): the first cut signed a request as a kind-1111 mention of the
+assistant and closed it with a 1111 reply — dropped. A signed request is
+now a *kind-30041 annotation on the section by the user* (the same shape
+as the notes that answer it), and an answer is an ordinary insertion that
+carries =["request", <request coordinate>]=; a signed request is /answered
+iff/ a local 30041 points at it — derived on every read, never recorded.
+- [X] =src/requests.rs= — =AnnotationRequest= (anchor, task, scope hints,
+      excerpt, output notes|kasten, status), =RequestStore=
+      (=<data_dir>/requests/=)
+- [X] ~the kind-1111 mention template (=p= the assistant, =t
+      annotation-request=) and the assistant's reply template~ —
+      *superseded 2026-09-17*: the signed request is built by
+      =build_insertion_template= (=A=/=a=/=e= anchor, =m=, =t:
+      annotation-request=, =scope= / =output= / =context= / =style= tags),
+      signed as the user via =resolve_publish_signer(SignAs::User)=,
+      ingested through =finalize_publish= — local by default; no reply
+      event, no assistant identity needed at ask time
+- [X] =POST/GET /api/v1/annotations/requests=, =/:id= (get/delete),
+      =/:id/answer=, =/:id/reopen=; =sign= (default false) + =broadcast=
+      (default false); a record keeps =event_id= and gains =coordinate=
+- [X] =InsertionBody.request= (validated as a 30041 coordinate) on
+      =POST /insertions= and =propose_insertion=; =insertions/load= items
+      carry =role: note | request= and =request= (the pointer), derived
+      engine-side so no client reads tags
+- [X] =list_requests= merges records (=rq_…=) with the store's =k:30041
+      t:annotation-request= events (=ev_…= when no record; deduped by
+      coordinate) and derives =answered= from the pointers; =get_request=
+      likewise; =answer_request= closes *records only*
+- [X] tools =list_requests= (Read) · =answer_request= (ComposeWrite) — ~posts
+      the 1111 reply when the request was signed~ (superseded: no reply)
+- [X] web: =LoadedInsertion.role= / =.request=; =InsertionCard= renders
+      nothing for =role=request= and wears an "↳ answers <title>" chip when
+      the note carries a pointer; =RequestCard= keys /signed/ off
+      =coordinate=, opens the signed 30041, delete/reopen only for records;
+      =AnnotationRequestModal= says "sign as an annotation (kind 30041)"
+- [X] annotate mode — second capture toggle beside highlight mode, no
+      identity needed; the selection opens =AnnotationRequestModal= (task,
+      title, scope chips, notes|kasten, sign / broadcast checkboxes, earlier
+      requests here with their answers → open the written notes); the event
+      menu's *Ask* (=q=) is the click door
+- [X] =/tendrl-requests= skill (=docs/skills/tendrl-requests/SKILL.md=,
+      symlinked into =.claude/skills/=) — the read → research → write →
+      close loop for Claude Code; passes the request's =coordinate= as
+      =request= on every =propose_insertion=; skips =answer_request= for
+      =ev_…= requests
+- [X] writing *styles* as events (kind 30078, =t: tendrl-style=): picker +
+      inline create in the ask window, =style= on the request / signed
+      request / every answered note, =list_styles= tool, =style:<coord>=
+      search from the cards ([[file:zettel/feat-insertions.org][feat-insertions]] § Styles)
+- [X] tests: =requests::= (record, 30041 request template, read-back,
+      answer pointer, store); =test_annotation_requests_unsigned_and_signed=
+      (unsigned → answered by hand; signed 30041 → load =role=request= →
+      note with =request= → answered derived; =ev_…= from the event alone)
+- [X] docs: decision zettel amended, feat-insertions § Asking for them,
+      =commands.org= recipe on =:3132= with the role / pointer /
+      derived-answered checks (=925c217=)
+- [ ] in-app answerer (API key): the same records, the chat loop as the
+      worker, streamed progress — optional, later (→ Open follow-ups)
+- [ ] =ClaudeProvider=: =output_config.format= (structured outputs) if the
+      in-app answerer wants a =ComposeState= in one shot
+- [ ] anchored bundle indexes: spec clause "insertion sets" + widen the
+      load filter to =kinds [30041, 30040]= so a kasten answer is found as a
+      packet, not only its pages (→ Open follow-ups)
 
 ** Phase 5b — The annotations table                                       :medium:
-- [ ] buffer kind =annotations:<addr>= (tours.ts + registry.ts +
-      BufferRenderer if-chain, per the NIP-34 recipe); the WM arranges it —
-      a split beside the reader on desktop, one buffer at a time on the
-      phone (reader / annotations / collective switched from the drawer);
-      the view switch (by section · by author · timeline · free) is the
-      buffer's own header on every shell
-- [ ] header = editable spell + =count:by= histogram chips (click adds/
-      drops =by:=); layouts: by section · by author · timeline · free
-- [ ] layout in a =$derived= (=FocusGraph= idiom); cards via keyed
-      ={#each}=; =use:draggable= pointer action pins a card; positions +
-      layout mode + cursor in =store.bufferState=, written on teardown
-- [ ] card = compact handle (title, first lines, anchor chip → scrolls
-      the reader; hover a section → its cards light); expand = open the
-      30041 in =reader:event:<id>=
-- [ ] =j=/=k= cursor, =data-cursor=, =data-tour=; no lifecycle hooks
+Design frozen 2026-09-17 in [[file:annotations-table-contract.org][the
+Track 0 contract]] from the approved prototype (artifact
+=7RNhEzyQ7nQW5NkBwH2MA5=, v2); zettel
+[[file:zettel/feat-annotations-table.org][feat-annotations-table]]. Five
+tracks build against it in parallel worktrees (=feat/annot-track-{a..e}=
+off =feat/annotations-table=); no two tracks edit the same file. The
+sketch that preceded the contract (D7 above) stands; where they differ
+the contract wins — five layouts, not four (collective added), a split
+beside the reader rather than a plain open, requests as badged cards.
+
+*Track 0 — contracts* (shipped =039aa1a=, branch =feat/annotations-table=)
+- [X] =docs/annotations-table-contract.org= — what ships, files per track,
+      engine API, app-state hooks, DOM contract, layout rules, view state
+- [X] =api.ts=: =InsertionCounts= (=by_author= / =by_parent= / =total=),
+      =LoadInsertionsRequest.since= / =.counts=, =LoadInsertionsResponse.counts=
+- [X] =state.svelte.ts=: =app.readerJump= + =requestReaderJump(root, addr)=
+      (nonce), =app.hoverAnchor= + =setHoverAnchor(v)= (no write when unchanged)
+- [X] =theme/reading.svelte.ts=: =reading.notesLayout: 'margin' | 'inline'=,
+      =setReadingNotesLayout=
+- [X] =components/annotations/table-model.ts= (pure): ids, =Section=,
+      =TableCard=, =Lane= / =Placed= / =Tick= / =LayoutResult=, =SIZES=,
+      =AnnotationsViewState= + =DEFAULT_VIEW=; =buildCards= / =buildSpell= /
+      =parseSpell= / =authorBars= implemented; =flattenToc= / =layoutCards=
+      declared for Track C
+- [X] =actions/draggable.ts= (pointer action); WM registration — =tours.ts=
+      (=annotations=, work class), =registry.ts=, =BufferRenderer= if-chain,
+      stub =AnnotationsBuffer.svelte= (=.abuf[data-root]= + a read-only
+      =.spell__input=); =tendrl-annotations-table= command, =SPC b o t=,
+      the =+page.svelte= =openAnnotationsTable= arm (=openBuffer= form)
+
+*Track A — engine* (=src/api/insertions.rs=, =src/engine.rs=)
+- [ ] =POST /insertions/load= gains =since: Option<i64>= (NIP-01 since on
+      the =#A= pass) and =counts: bool= — the pass runs *without* the author
+      filter when set, histograms over the whole root, then =retain= by author
+- [ ] response =counts: { by_author, by_parent, total }= of =TagValueCount=;
+      =by_author= labelled with the kind-0 name via =label_author_buckets=
+      (visibility widened); =by_parent= values are parent coordinates;
+      notes only — =role == Request= excluded
+- [ ] Confirm-mode intent text "any author (table)" when =counts= is set
+      and authors are given
+- [ ] pure =insertion_counts(&[LoadedInsertion]) -> InsertionCounts= + unit
+      test; one assertion added to =test_insertion_propose_load_and_promote=
+
+*Track B — reader* (=ReaderBuffer=, the section views, the cards, Settings, =+page.svelte=)
+- [ ] Tools sheet: =.tools-sheet__row button.ins-table= "table N" (N = notes,
+      not requests); =new= badge for its first 3 openings via discovery
+- [ ] =openAnnotationsTable= body: split beside the reader on desktop
+      (=store.splitFocused=), =openBuffer= on the mobile shell
+- [ ] =app.readerJump= applied once per nonce (=appliedJumpNonce=) →
+      =gotoSection(i, 'teleport')= + scroll into view; =app.hoverAnchor= →
+      =hotAddr= down to the section views → =.section.anchor-hot= with an
+      =.anchor-tip= "N cards →"
+- [ ] notes layout: =.rd-content.notes-margin= when =reading.notesLayout ===
+      'margin'= && pane wide enough && not split — section as =grid:
+      minmax(0, measure) 280px=, notes in =.section__side=; otherwise inline
+      as today; the phone folds as today; Settings → Reading → *notes:
+      margin | inline*
+- [ ] =InsertionCard=: =style="--au: <pubkeyToColor>"=, =.icard__dot=, the
+      left rail =3px solid var(--au)=; =RequestCard=: same rail/dot,
+      =.badge= "? request" / =.badge.answered= "✓ request · answered", no
+      dashed borders; the reader stops counting request-30041s as pending
+      notes
+
+*Track C — the table* (=AnnotationsBuffer.svelte=, =components/annotations/*=, =table-model.ts= bodies)
+- [ ] =AnnotationsBuffer= replaces the stub: loads via a plain =book= object
+      (effect-loop discipline), effects keyed on =app.insertionsVersion= /
+      =app.requestsVersion=, live updates through =onStoreEvent= +
+      =concernsRoot= debounced; view state read once from =store.bufferState=,
+      written on =$effect= teardown; no lifecycle hooks
+- [ ] =AnnotationsSpell=: =.spell__input= (editable; =Enter= → =parseSpell=,
+      foreign root refused with a toast), =.spell__wand= → =SpellComposerModal=,
+      chips =.chip--by= / =.chip--sec= / =.chip--since= (all · 7d · 30d),
+      =.lay button[data-mode]= ×5; =.hist .bar[data-pk]= from =authorBars=
+      (=.on=, inline =--au=, fill = share of total, =.bar__n=) — click toggles
+      =by:= and re-renders the spell from =buildSpell=
+- [ ] =AnnotationsTable=: =.atable= scroll container, =.cv= canvas sized from
+      =LayoutResult=, =.lane[data-lane]= + =.lane__lab= (=.lane.hot= on
+      =hoverAnchor=), =.tick= / =.axis= marks, =.legend=
+- [ ] =AnnotationCard=: =.acard[data-cursor][data-id]= at =left/top=, modifiers
+      =.m= / =.x= / =.cur= / =.pinned= / =.dragging=, inline =--au=; =.acard__h=
+      (=.acard__anchor= "→ §n", =.badge= or the placement word, =.acard__by= +
+      =.acard__dot=), =.acard__t=, =.acard__b= (masked), =.acard__f=
+      (=.acard__style= "✎ …", "↳ answer" chip, =.acard__open=)
+- [ ] =flattenToc= + =layoutCards= per the contract's layout rules (section ·
+      author · timeline · free · collective; expanded =WX × HX= above
+      siblings, no re-pack; pins only in free; the drag transient never an
+      input)
+- [ ] keys with the table focused: =j=/=k= cursor, =Enter= expand, =←=/=→= and
+      =m= mode, =Esc= clears expand — a =nav= handler the way
+      =RepositoryBuffer= registers one (=NavAction=)
+- [ ] mounts =AnnotationsList= behind =mobileNav.isMobile= (or the shell flag)
+
+*Track D — mobile* (=components/annotations/AnnotationsList.svelte=, mobile-nav, drawer)
+- [ ] =AnnotationsList= — self-contained: takes =cards=, =layout=, =sections=,
+      =view= and the same callbacks; =.vseg button[data-mode]= (no =free=),
+      =.mspell= (collapsed spell text + wand), =.mhist= bars, =.alist= with
+      =.grp= headers from lanes and =.acard.m= rows
+- [ ] tapping a row's =.acard__anchor= switches to the reader buffer and jumps
+- [ ] mobile-nav view provider + the ☰ drawer entry for =annotations:<root>=
+
+*Track E — docs + harness* (this file, the zettels, =commands.org=, =scripts/verify/=)
+- [X] this plan: Phase 5 on the 30041 model, Phase 5b per track, Open follow-ups
+- [X] =docs/zettel/feat-annotations-table.org= (linked from the index and
+      feat-insertions § Table); decision-requests-are-events amended for the
+      table's use of the pointer
+- [X] =docs/commands.org= "Annotations table — verify": build, scratch engine
+      on =:3131=, =nak= + endpoint seeding (3 sections · 5 notes by 2 keys · 1
+      signed request), the harness, teardown
+- [X] =scripts/verify/annotations-table.mjs= — CDP harness (Node ≥22, no
+      deps): first-run modals, reader open, Tools → table, the split, per-mode
+      lane/card counts, author bar → spell, drag → pin, hover → =.anchor-hot=,
+      =§n= → reader scroll, 390×844 → =.vseg= + =.alist .grp=; PASS/FAIL per
+      check, non-zero exit on any FAIL, screenshots to =--out=
+- [ ] run the harness end to end after Tracks A–D merge (today it proves the
+      driver — reader + search steps — and reports the table steps as FAIL)
+
+*After merge*
+- [ ] harness green on the merged branch; an MCP =propose_insertion= appears
+      live on the table (the contract's live check — not scripted yet)
 - [ ] decide =d3-force= only after a real 100-card set is on screen
+      (→ Open follow-ups)
+
+** Phase 5c — Vocabulary requests, merge requests, notifications        :medium:
+Design approved 2026-09-24 in [[file:vocabulary-workflow.org][vocabulary-workflow]]
+(prototype artifact =JFf3nz9UQjPLew6oBj96oB= v5); zettels
+[[file:zettel/idea-vocabulary-requests.org][idea-vocabulary-requests]],
+[[file:zettel/decision-merge-requests-818.org][decision-merge-requests-818]],
+[[file:zettel/feat-notifications.org][feat-notifications]],
+[[file:zettel/decision-asks-routing.org][decision-asks-routing]]. Built 2026-09-24 in
+order on a chain of branches (=feat/vocab-request= → =feat/vocab-definitions= →
+=feat/vocab-relink= (+ =feat/merge-requests=) → =feat/notifications=), each
+live-verified with the =scripts/verify/= harnesses listed in =docs/commands.org=;
+the chain merges back onto =feat/annotations-table=.
+
+*Step 1 — the ask* (=feat/vocab-request=, built 2026-09-24: engine =4a75507=, web =a21ec5e=, harness =scripts/verify/vocab-request.mjs= 15/15 live)
+- [X] =requests.rs=: =output: vocabulary= + =terms: Vec<String>= on the record
+      and as =term= tags on the signed 30041; =content= generated engine-side
+      ("define these words in the context of these events: a, b" / the
+      empty form); =context= = the paragraphs the terms fall in
+- [X] =tools.rs::list_requests= hands =terms= to the agent; skill branch
+      =output: vocabulary= → one =propose_insertion= per term with
+      =role: definition=
+- [X] =AnnotationRequestModal=: third output seg; the section content
+      rendered word by word (hover · drag-highlight · click a highlight
+      removes it); generated content line; *event preview* (unsigned JSON
+      + tags) at the foot — the general pattern for every event-creating
+      modal (=feat-ui-patterns=)
+- [X] capture action reads *annotate*; annotate mode + a selection opens
+      the modal with the selection pre-highlighted (≤ 4 words)
+
+*Step 2 — definitions* (=feat/vocab-definitions=, built 2026-09-24: engine =d0a0404=, web =cfb598f=; live API 8/8 + GUI harness)
+- [X] =insertion.rs::InsertionRole::Definition= from =t: definition=;
+      =propose_insertion= gains =role= (sets =t=, =T= from title);
+      =insertions/load= tags =role: definition=
+- [X] =InsertionCard= "def" badge, term chip; table =role= filter; hover on
+      a ={{ref}}= to a definition shows its first lines
+- [X] promotion *per definition event*: card button → the glossary bundle
+      (a 30040 in the appendix slot) gains/loses that =a=; index republished;
+      glossary lists exactly the promoted ones
+      Note: a promoted definition renders through the reader's nested-index
+      row ("▸ Glossary · N items", collapsed by default) — the glossary bundle
+      is an ordinary sub-index. Follow-up: expand a =t: glossary= sub-index by
+      default. Found on the way: the =#A= load filter only asked for 30041, so
+      bundles never loaded — fixed in =d0a0404=.
+
+*Step 3 — relink, own publication* (=feat/vocab-relink=, built 2026-09-24: =link_terms= =8a124e6=, engine =35e703e=, web =a383179=; live API 8/8 + GUI 10/10)
+- [X] =nostrdown::link_terms(content, format, &[(term, coord)]) -> (String, Vec<Hunk>)=,
+      pure: first occurrence per section, skip code / headings / existing
+      links / anything inside ={{ }}=; display keeps the author's wording
+- [X] =POST /publication/relink/preview= + =/relink=: per-section hunks +
+      =a= tags, index structural diff, per-definition glossary selection;
+      publish = new versions under the same =d= (sign_as user), local
+      until broadcast
+- [X] reader: the request card's "relink N terms ▸" → diff gate → armed
+      sign; refs render as links
+      Also: a definition ref resolves with its first sentence as =summary=
+      (=9fb4d74=), so the hover card shows the sense. =link_terms= skips a
+      term the text already references (idempotent). "open in composer" is a
+      disabled placeholder in the modal.
+
+*Step 4 — foreign publication: derivative + 818* (=feat/merge-requests= =4642f2f= + =feat/vocab-relink= =d7d904d= / web =5ae99dc=; built 2026-09-24, two-key API 14/14; GUI of the foreign modal pending a two-key harness)
+- [X] section copy process (=fork_section=): every tag verbatim, minted
+      =d=, =E= to the copied version, =p= to its author; =fork_index=
+      reused for the index
+- [X] =publication/merge_request.rs=: 818 template + parse (=a= target
+      30040/30041, =e= base, =e … source=, =p= owner), status from the
+      newest kind-7 by the target owner; spec clause in
+      =nips/NKBIP-01-insertions.org=
+- [X] routing: =engine.inbox_relays_for(pubkey)= (10002 via the indexer
+      composition → =read_relays()=), =destination_set(target, owner)= =
+      inbox ∪ provenance (=note.relays()=) ∪ =a=-tag hints ∪ mine, each
+      with a reason; refuse when inbox and provenance are both unknown;
+      the Confirm modal lists relay + reason
+- [X] =/relink= on a foreign root → derivative + 818 (+ 818 event preview)
+
+*Step 5 — notifications + review* (=feat/notifications=: rules/prefs/list/fetch =333b4ea=, web bell/list/settings =e92b061=, live API 7/7 + GUI 7/7 2026-09-24; review =17e8a59= / web =68bcbb5=; live API 14/14 + GUI 11/11 2026-09-24)
+- [X] =notifications.rs=: =Rule= per kind (tag → mine), defaults (818 /
+      7-on-my-818 / signed requests on mine) + optional kinds (1111, 9802,
+      7, 9735, 30045, any =p=); prefs in =<data_dir>/notifications.json=;
+      =GET /api/v1/notifications= (asks · activity · mine), =GET/PUT
+      /notifications/prefs=, =POST /notifications/fetch= (Confirm-gated,
+      one filter per rule, my read relays ∪ my provenance relays)
+- [X] =GET /notifications/:id/diff=: base pairing (the 818's =e=, else
+      newest local; say when the target moved on), content hunks, index
+      structural diff, *the owner's next version*
+- [X] =POST /notifications/:id/merge= (sign next versions, same =d= + kind
+      7 =+= + broadcast) · =/decline= (kind 7 =-=, reason as content)
+- [X] web: Settings › Notifications (checkable kinds, count | list); 🔔
+      modeline pill (desktop) / ☰ drawer status row (phone) → the list
+      (=AnnotationsList= across publications, ask colour); an 818 as an
+      ordinary card under its target (=role: ask= in the load pass);
+      =MergeRequestReview= on the diff-gate primitive: decline − · open
+      merged result in composer · merge + (armed)
+
+*Step 6 — the agent* (on =feat/notifications= =3fc4a6c=, 2026-09-24)
+- [X] tools: =list_asks= · =get_ask_diff= · =review_ask= (a structured
+      RESULT kept as a local record — not an event) · =prepare_merge=
+      (the owner's next version as an unsigned draft) · =fetch_asks=
+      (Network); no =merge_ask= / =decline_ask=
+- [X] =/tendrl-requests= skill: vocabulary branch; merge-request branch
+      (=get_ask_diff= → =review_ask=; =prepare_merge= only when asked);
+      verdicts reported; ends with what still needs the user's key
+
+*Follow-ups (not in 5c)*
+- [ ] nostrdown multi-target ref ={{ref:a,b|display}}= → chooser
+- [ ] live relay subscription for =#p me= (engine-held; the agent still pulls)
+
+** Phase 5d — The annotations ledger                                     :medium:
+The user, 2026-09-24, on the Phase 5b table: "the ui is kind of clunky for
+viewing the annotations, especially the table." Redesign mocked as an
+interactive prototype (artifact =8ZTGgiDa6RPZGpRdWCWRkn= v5, committed as
+[[file:prototypes/annotations-ledger.html][prototypes/annotations-ledger]]),
+approved: "this is a great design. really conform to it." Contract frozen
+in [[file:annotations-ledger-contract.org][annotations-ledger-contract]]
+(replaces the table contract); zettel
+[[file:zettel/feat-annotations-table.org][feat-annotations-table]] rewritten
+as the ledger. Six tracks in ONE worktree (=feat/annotations-ledger=, off
+=feat/annotations-table=) with disjoint files; the harness runs at the end.
+
+- [X] *Track 0* — contract + prototype committed; =api.ts=
+      (=LoadedInsertion.reply_to=, =replies= map, =InsertionRequest.reply_to=);
+      =state.svelte.ts= (=revealAnnotation= / =requestRevealAnnotation=,
+      =InsertionComposerOpen.replyTo=, the page's =onAnnotationsTable= slot)
+- [X] *Track A — engine* (=src/api/insertions.rs=, =publication/insertion.rs=,
+      =tools.rs=): =reply_to= on =POST /insertions= → =["q", coord, hint, pk]=
+      (400 outside the root); =insertions/load= rows carry =reply_to=, the
+      body's =replies: true= returns coordinate → kind-1111 count (one
+      =#A= query); =propose_insertion= takes =reply_to=; pure
+      =reply_counts= + tests
+- [X] *Track B — the ledger* (=AnnotationsBuffer=, =components/annotations/*=):
+      =ledger-model.ts= (rows, four groupings, =flatOrder=, facet counts,
+      spell round trip); =LedgerHeader= (spell · + annotate · group ·
+      rows|board · facets who/where/what/when); =LedgerRows= / =LedgerRow= /
+      =LedgerBody= (in place or =.detail= pane; per-kind =.acts=); =LedgerBoard=;
+      =AnnotationThread= (kind-1111 replies, sign reply, note in reply);
+      keys j/k/Enter/Esc/g/n; the canvas files, the mobile list and
+      =actions/draggable= deleted
+- [X] *Track C — the reader* (=ContinuousView=, =PaginatedView=, =ReaderBuffer=,
+      =reading.svelte.ts=, =SettingsBuffer=, =InsertionCard=): the =.strip= of
+      =.stub=s under each section, one open card per section; "n annotate"
+      in the section title row; the margin layout and its preference
+      removed; =InsertionCard= gains "≡ row" and the compact thread
+- [X] *Track D — the windows* (=AnnotationRequestModal=, =RequestCard=,
+      =InsertionComposerModal=): answer mode one term at a time (term
+      picker with defined/signed/skipped, "+ another term…", sign pages
+      and closes on the last, skip, the second-definition warning);
+      "define them myself ▸" from vocabulary mode; "define a term yourself ▸"
+      on an answered vocabulary request; the composer's =replyTo= chip
+- [X] *Track E — the review* (=MergeRequestReviewBuffer=, =DiffBlock=,
+      =+page.svelte=): the review takes the reader's leaf in a split
+      ("← reader" restores it); status strip, the ask, "what changes"
+      tiles, the definitions being linked, per-section =details=, the
+      thread, the sticky footer whose verdict stays; the page registers
+      =onAnnotationsTable=
+- [X] *Track F — docs + verify*: this phase; zettel; commands.org
+      "Annotations ledger — verify"; =scripts/verify/annotations-ledger-seed.sh=
+      + =annotations-ledger.mjs= (the table harness removed)
+- [X] live: the harness green on a fresh seed (split · groups · facets ·
+      thread + reply · answer the ask · define a term · relink · review in
+      the reader's leaf · strip · reveal · hover · scroll · phone)
 
 ** Phase 6 — Docs and kasten                                               :small:
 - [ ] =feat-assistant= → context set, MCP surface, signing: shipped
@@ -371,7 +707,59 @@ choice; 5 is mostly UI once 1–3 exist.
   derivations before settling; latency vs synthesis quality is the
   user's call.
 
+* Open follow-ups
+
+Deferred deliberately; each is a checkbox so it is ticked, not deleted,
+when it ships.
+
+- [ ] *Data-dir persistence for the assistant identity and bunker
+      pairings.* The =keyring= crate has no platform backend, so on Linux it
+      is the in-memory mock: every restart drops the assistant ncryptsec, the
+      user's and the assistant's =BunkerPersist=, and the assistant's Amber
+      pairing (Phase 2 follow-ups). Persist them under =<data_dir>/= per
+      [[file:zettel/decision-no-keyring-backend.org][the decision]] and make
+      boot reconnect real everywhere.
+- [ ] *Anchored-bundle-index spec clause.* =nips/NKBIP-01-insertions.org=
+      needs an "insertion sets" clause — a 30040 that carries the same
+      anchor tags as its pages — and =insertions/load= widens to =kinds
+      [30041, 30040]= so a kasten written in answer to a request is found
+      as a packet, not only as its pages (Phase 5).
+- [ ] *An in-app answerer.* The same request records, the chat loop as the
+      worker (API key, the user's own cost), streamed progress; optionally
+      =ClaudeProvider= structured outputs (=output_config.format=) for a
+      =ComposeState= in one shot. Same contract as the MCP loop — one
+      shape, two answerers ([[file:zettel/decision-requests-are-events.org][decision]]).
+- [ ] *Live relay subscriptions.* The store stream is local only (Phase 3,
+      § Live): a note ingested from a relay shows up, but nothing holds a
+      relay REQ open. A subscription per open publication — or per table —
+      is the step after; Confirm-gated like any fetch.
+- [ ] *Section d-tag reuse on republish.* A promoted insertion keeps its
+      minted =d=; a republished section from the composer mints a new one.
+      Decide when a rewrite of a note is a new version (same =d=) versus a
+      new note, and let the composer's "open in composer" hand-off keep the
+      coordinate.
+- [ ] *Cross-publication refs.* A note anchored to one publication that
+      cites a section of another (nostrdown ={{ref:}}= is sibling-only;
+      =naddr= works but resolves cold). The table could show the "cited
+      from elsewhere" edge; the reader could resolve a foreign =ref= by
+      coordinate.
+- [ ] *Collective grid refinements.* Row/column ordering (by count vs
+      reading order), cell stacks past ~5 cards, a per-cell count instead of
+      a stack when dense, sticky axis labels while scrolling.
+- [ ] *=d3-force= after a 100-card set.* Free layout is the section
+      layout plus pins today; only a real 100-card table on screen decides
+      whether force clustering (pure math in the same =$derived=) earns its
+      bytes.
+- [ ] *The store stream emits =request= when a pointer note is ingested.*
+      Today an ingested note with a =request= tag arrives as =ingested= only;
+      the request card learns it was answered on the next re-read of the
+      request list. Emit a =request= handle (root, parent, the coordinate,
+      =status: answered=) from the ingest path so the badge flips without
+      the list round trip.
+
 * Related
+- [[file:annotations-table-contract.org][Annotations table — the Track 0 contract]]
+- [[file:zettel/feat-annotations-table.org][Annotations table]] — the feature zettel
 - [[file:zettel/idea-insertions.org][Idea: insertions]]
 - [[file:zettel/decision-context-set-engine-owned.org][Decision: context set is engine-owned]]
 - [[file:zettel/decision-assistant-signs-own-key.org][Decision: the assistant signs with its own key]]

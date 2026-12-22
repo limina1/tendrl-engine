@@ -197,6 +197,8 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
 
     info!("Starting nostr-engine v{}", env!("CARGO_PKG_VERSION"));
     info!("Data directory: {}", config.database.data_dir);
+    // Keyring entries are scoped to this data dir (see identity.rs).
+    crate::identity::set_keyring_namespace(&config.database.data_dir);
 
     // Bind FIRST — before the engine (and its LMDB environment) exists
     // and before any background task is spawned. A taken port must fail
@@ -365,8 +367,8 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         .allow_headers(Any);
 
     // Chat state + LLM provider
-    let ai_policy = match config.ai.enabled_tools.clone() {
-        Some(names) => tools::ToolPolicy::from_enabled(names),
+    let ai_policy = match config.ai.enabled_tools.as_deref() {
+        Some(names) => tools::ToolPolicy::from_saved(names, config.ai.known_tools.as_deref()),
         None => tools::ToolPolicy::default(),
     };
     let prompt_path = api::resolve_prompt_path(
@@ -420,6 +422,35 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         policy: Arc::new(std::sync::RwLock::new(ai_policy)),
         system_prompt_path: prompt_path,
         providers: Arc::new(providers),
+    };
+
+    // The engine speaks MCP: same catalog, same live policy, token-gated.
+    let mcp_routes = if config.mcp.enabled {
+        match crate::mcp::load_or_mint_token(state.data_dir(), config.mcp.token.as_deref()) {
+            Ok((token, token_path)) => {
+                let auth = Arc::new(crate::mcp::McpAuth {
+                    token,
+                    loopback: loopback_token.clone(),
+                    token_path: token_path.clone(),
+                    url: format!("http://127.0.0.1:{}/mcp", config.server.port),
+                });
+                info!(
+                    "MCP: {} (token {})",
+                    auth.url,
+                    token_path
+                        .as_ref()
+                        .map(|p| format!("in {}", p.display()))
+                        .unwrap_or_else(|| "from config".into())
+                );
+                Some(crate::mcp::routes(chat_state.clone(), auth))
+            }
+            Err(e) => {
+                tracing::warn!("MCP: not served — could not read or mint the token: {e}");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let chat_routes = Router::new()
@@ -501,6 +532,8 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         // picked relays — in any mode, local included (the pick is the approval).
         .route("/api/v1/broadcast/plan", get(crate::broadcast::handlers::plan))
         .route("/api/v1/broadcast/send", post(crate::broadcast::handlers::send))
+        // …and the same pick as NIP-09 deletion requests (own events only).
+        .route("/api/v1/broadcast/delete", post(crate::broadcast::handlers::delete))
         // Reading / listening history: local "where was I" per publication.
         .route(
             "/api/v1/history",
@@ -747,7 +780,17 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         // Documents
         .route("/api/v1/documents", get(api::list_documents_handler))
         .route("/api/v1/documents/parse", post(api::parse_document_handler))
+        .route(
+            "/api/v1/documents/:name",
+            axum::routing::delete(api::delete_document_handler),
+        )
         .route("/api/v1/import", post(api::import_document_handler))
+        // EPUB → AsciiDoc publication for the composer (a distinct path from
+        // `/api/v1/import`; axum matches routes exactly, no prefix overlap)
+        .route(
+            "/api/v1/import/publication",
+            post(api::import_publication_handler),
+        )
         // Profile + relay config + fetch
         .route("/api/v1/profile/:pubkey", get(api::profile_handler))
         .route("/api/v1/profiles/fetch", post(api::fetch_profiles_handler))
@@ -772,6 +815,10 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         .route(
             "/api/v1/network/fetch-kill",
             post(api::network_fetch_kill_handler),
+        )
+        .route(
+            "/api/v1/network/publish-cancel",
+            post(api::network_publish_cancel_handler),
         )
         .route(
             "/api/v1/network/reset-mode-choice",
@@ -837,6 +884,8 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         .route("/api/v1/embed/reindex", post(api::embed_reindex_handler))
         .route("/api/v1/embed/prefetch", post(api::embed_prefetch_handler))
         .route("/api/v1/embed/config", post(api::embed_config_handler))
+        .route("/api/v1/embed/delete-index", post(api::embed_delete_index_handler))
+        .route("/api/v1/embed/delete-model", post(api::embed_delete_model_handler))
         // Claude Code sessions
         .route(
             "/api/v1/claude-sessions",
@@ -855,6 +904,10 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         .route(
             "/api/v1/feed/kinds",
             get(api::feed_kinds_get_handler).put(api::feed_kinds_put_handler),
+        )
+        .route(
+            "/api/v1/media/prefs",
+            get(api::media_prefs_get_handler).put(api::media_prefs_put_handler),
         )
         .route("/api/v1/publications/relays", get(api::feed_relays_handler))
         .route("/api/v1/bookshelf", get(api::bookshelf_handler))
@@ -935,12 +988,119 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         )
         .route("/api/v1/section-edit/preview", post(api::section_edit::preview_handler))
         .route("/api/v1/section-edit/publish", post(api::section_edit::publish_handler))
-        .route("/api/v1/merge-requests", get(api::merge_requests::list_handler))
-        .route("/api/v1/merge-requests/destinations", post(api::merge_requests::destinations_handler))
-        .route("/api/v1/merge-requests/react", post(api::merge_requests::react_handler))
-        .route("/api/v1/merge-requests/:id/diff", get(api::merge_requests::review_handler))
-        .route("/api/v1/merge-requests/:id/merge", post(api::merge_requests::merge_handler))
-        .route("/api/v1/merge-requests/:id/decline", post(api::merge_requests::decline_handler))
+        .route(
+            "/api/v1/insertions",
+            post(api::insertions::insertion_publish_handler),
+        )
+        .route(
+            "/api/v1/insertions/preview",
+            post(api::insertions::insertion_preview_handler),
+        )
+        .route(
+            "/api/v1/insertions/bundle",
+            post(api::insertions::bundle_publish_handler),
+        )
+        .route(
+            "/api/v1/insertions/bundle/preview",
+            post(api::insertions::bundle_preview_handler),
+        )
+        .route(
+            "/api/v1/insertions/load",
+            post(api::insertions::insertions_load_handler),
+        )
+        .route(
+            "/api/v1/notifications",
+            get(api::notifications::list_handler),
+        )
+        .route(
+            "/api/v1/notifications/prefs",
+            get(api::notifications::prefs_get_handler).put(api::notifications::prefs_put_handler),
+        )
+        .route(
+            "/api/v1/notifications/fetch",
+            post(api::notifications::fetch_handler),
+        )
+        .route(
+            "/api/v1/notifications/dismiss",
+            post(api::notifications::dismiss_handler),
+        )
+        .route(
+            "/api/v1/insertions/glossary",
+            post(api::insertions::glossary_publish_handler),
+        )
+        .route(
+            "/api/v1/insertions/glossary/preview",
+            post(api::insertions::glossary_preview_handler),
+        )
+        .route(
+            "/api/v1/merge-requests",
+            get(api::merge_requests::list_handler),
+        )
+        .route(
+            "/api/v1/merge-requests/destinations",
+            post(api::merge_requests::destinations_handler),
+        )
+        .route(
+            "/api/v1/merge-requests/react",
+            post(api::merge_requests::react_handler),
+        )
+        .route(
+            "/api/v1/merge-requests/:id/diff",
+            get(api::merge_requests::review_handler),
+        )
+        .route(
+            "/api/v1/merge-requests/:id/merge",
+            post(api::merge_requests::merge_handler),
+        )
+        .route(
+            "/api/v1/merge-requests/:id/decline",
+            post(api::merge_requests::decline_handler),
+        )
+        .route(
+            "/api/v1/merge-requests/:id/review",
+            get(api::merge_requests::agent_review_handler),
+        )
+        .route(
+            "/api/v1/publication/fork",
+            post(api::insertions::fork_publish_handler),
+        )
+        .route(
+            "/api/v1/publication/fork/preview",
+            post(api::insertions::fork_preview_handler),
+        )
+        .route(
+            "/api/v1/publication/relink",
+            post(api::insertions::relink_publish_handler),
+        )
+        .route(
+            "/api/v1/publication/relink/preview",
+            post(api::insertions::relink_preview_handler),
+        )
+        .route(
+            "/api/v1/annotations/requests",
+            get(api::requests::list_handler).post(api::requests::create_handler),
+        )
+        .route(
+            "/api/v1/annotations/requests/preview",
+            post(api::requests::preview_handler),
+        )
+        .route(
+            "/api/v1/annotations/requests/:id",
+            get(api::requests::get_handler).delete(api::requests::delete_handler),
+        )
+        .route(
+            "/api/v1/annotations/requests/:id/answer",
+            post(api::requests::answer_handler),
+        )
+        .route(
+            "/api/v1/annotations/requests/:id/reopen",
+            post(api::requests::reopen_handler),
+        )
+        .route("/api/v1/store/events", get(api::store_events_handler))
+        .route(
+            "/api/v1/styles",
+            get(api::styles::list_handler).post(api::styles::create_handler),
+        )
         .route("/api/v1/event/templates", get(api::event_templates_handler))
         .route("/api/v1/event/mint-d", get(api::event_mint_d_handler))
         .route("/api/v1/event/preview", post(api::event_preview_handler))
@@ -957,6 +1117,7 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         .route("/api/v1/spell/book/save", post(spell::book_save_handler))
         .with_state(state.clone())
         .merge(chat_routes)
+        .merge(mcp_routes.unwrap_or_default())
         .merge(identity_routes)
         .merge(signing_routes)
         .merge(assistant_signer_routes)

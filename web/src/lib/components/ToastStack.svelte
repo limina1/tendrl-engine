@@ -2,6 +2,7 @@
 	import { getAppState } from '$lib/state.svelte';
 	import { shell } from '$lib/wm/shell.svelte';
 	import { fly } from 'svelte/transition';
+	import { cancelPublish } from '$lib/api';
 
 	const app = getAppState();
 
@@ -24,6 +25,28 @@
 		const elapsed = Math.min(nowTick - toast.startedAt, toast.ttlMs);
 		// 360deg when nothing has elapsed → 0deg when fully elapsed.
 		return Math.max(0, 360 * (1 - elapsed / toast.ttlMs));
+	}
+
+	// A running publish (determinate bar, not yet settled) can be stopped.
+	let stopping = $state<Record<string, boolean>>({});
+	function running(t: (typeof app.toasts)[number]): boolean {
+		return (
+			t.activity?.mode === 'publish' &&
+			!!t.progress &&
+			t.progress.done < t.progress.total &&
+			t.kind !== 'success' &&
+			t.kind !== 'error'
+		);
+	}
+	async function stop(opId: string) {
+		stopping = { ...stopping, [opId]: true };
+		try {
+			const ok = await cancelPublish(opId);
+			if (!ok) app.pushToast('That publish had already finished', 'info', 2500);
+		} catch (e) {
+			stopping = { ...stopping, [opId]: false };
+			app.pushToast(`Could not stop: ${e instanceof Error ? e.message : e}`, 'error', 4000);
+		}
 	}
 
 	function onToastClick(toast: { id: number; pinned: boolean }) {
@@ -76,6 +99,21 @@
 					>
 				{/if}
 			</span>
+
+			{#if t.activity && running(t)}
+				<button
+					class="toast__btn toast__btn--stop"
+					disabled={stopping[t.activity.operation_id]}
+					onclick={(e) => {
+						e.stopPropagation();
+						if (t.activity) stop(t.activity.operation_id);
+					}}
+					title="Stop sending — events a relay already took stay there"
+					aria-label="Stop publishing"
+				>
+					{stopping[t.activity.operation_id] ? 'stopping…' : '■ stop'}
+				</button>
+			{/if}
 
 			{#if t.pinned}
 				{#if t.activity}
@@ -220,6 +258,15 @@
 		cursor: pointer;
 		border-radius: 3px;
 		flex-shrink: 0;
+	}
+	.toast__btn--stop {
+		color: var(--red);
+		border: 1px solid color-mix(in srgb, var(--red) 50%, transparent);
+		white-space: nowrap;
+	}
+	.toast__btn--stop:disabled {
+		opacity: 0.6;
+		cursor: default;
 	}
 	.toast__btn:hover {
 		background: color-mix(in srgb, var(--fg) 10%, transparent);

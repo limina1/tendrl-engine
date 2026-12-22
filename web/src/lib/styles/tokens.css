@@ -66,6 +66,7 @@
   --id-local:        #e9b189;  /* yellow — local-only, not synced */
   --id-remote:       #89b8c2;  /* cyan — fetched from relay */
   --id-draft:        #e27878;  /* red — unsigned draft */
+  --ask:             var(--orange); /* orange — an ask: a request to your agent, a merge request for you (the vocabulary-workflow artifact's accent) */
 
   /* State */
   --state-online:    #b4be82;
@@ -1437,6 +1438,7 @@ body { font-size: var(--t-base); }
   white-space: nowrap;
 }
 .pill--ghost { border: 1px solid var(--base3); color: var(--base6); }
+.pill--notif { border: 1px solid rgba(226, 164, 120, 0.5); color: var(--orange); }
 .pill--local { background: color-mix(in srgb, var(--id-local) 12%, transparent); color: var(--id-local); }
 /* `json` action pill — clickable, opens the row's underlying event in
    the structured EventViewModal. Tinted with --id-yours to match the

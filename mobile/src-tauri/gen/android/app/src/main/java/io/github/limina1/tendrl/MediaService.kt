@@ -82,7 +82,11 @@ class MediaService : Service() {
     when (intent?.action) {
       ACTION_STATE -> apply(intent)
       ACTION_BUTTON -> MediaBridge.dispatch(intent.getStringExtra(EXTRA_ACTION) ?: "pause")
-      ACTION_STOP -> { MediaBridge.keepAwake = false; stopSelf(); MediaBridge.settle() }
+      // Stop button / notification swiped away: the page owns the audio, so
+      // tell it to close the player first — stopping only the service left
+      // the <audio> playing and the next state sync brought the notification
+      // straight back.
+      ACTION_STOP -> MediaBridge.userStop(this)
       // Restarted by the system with no intent: nothing to show, go away.
       null -> stopSelf()
     }
@@ -220,6 +224,17 @@ class MediaService : Service() {
   private fun releaseWake() {
     wakeLock?.let { if (it.isHeld) it.release() }
     wakeLock = null
+  }
+
+  // tendrl swiped out of recents. The foreground service would otherwise
+  // keep the process — and the WebView's audio — alive with no UI to reach
+  // it. Closing the app means stopping the narration: tell the page, drop
+  // the service, and end the process (the engine is in-process too).
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    MediaBridge.userStop(this)
+    releaseWake()
+    super.onTaskRemoved(rootIntent)
+    android.os.Process.killProcess(android.os.Process.myPid())
   }
 
   override fun onDestroy() {

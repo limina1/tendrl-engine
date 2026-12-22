@@ -8,6 +8,8 @@
 	import RefreshIcon from '$lib/components/RefreshIcon.svelte';
 	import type { NostrEvent, SearchResult, EditorInsertMode } from '$lib/types';
 	import ProfileName from './ProfileName.svelte';
+	import { untrack } from 'svelte';
+	import { countsLabel, wantHighlightCounts } from '$lib/discussions/highlight-counts.svelte';
 	import ReplyBox from './ReplyBox.svelte';
 	import { getAppState } from '$lib/state.svelte';
 	import { isHex64, stripNostrPrefix } from '$lib/nostr/nip19';
@@ -210,7 +212,11 @@
 					? 'Read article'
 					: n.kind === 30818
 						? 'Read wiki page'
-						: 'Read event'
+						: n.kind === 9802
+							? 'Read highlight'
+							: n.kind === 1111
+								? 'Read comment'
+								: 'Read event'
 	);
 	let containingIndexes: { id: string; pubkey: string; d_tag: string; title: string }[] = $state([]);
 
@@ -284,6 +290,14 @@
 		if (list.length === 1) attNav(list[0]);
 		else if (list.length > 1) attachedOpen = attachedOpen === g ? null : g;
 	}
+
+	// Hovering a highlight row says what hangs off it (annotations,
+	// comments) — counts are asked for when the list unfolds.
+	$effect(() => {
+		const list = attachedOpen && attached ? attached[attachedOpen] : [];
+		const ids = list.filter((ev) => ev.kind === 9802).map((ev) => ev.id);
+		if (ids.length) untrack(() => wantHighlightCounts(ids));
+	});
 
 	function attTag(ev: api.AttachedEvent, name: string): string | null {
 		return ev.tags.find((t) => t[0] === name)?.[1] ?? null;
@@ -429,6 +443,80 @@
 		commentOpen = !commentOpen;
 	}
 
+	// Annotate — open the insertion composer anchored here (NKBIP-01
+	// insertions). A 30040 is its own root; a 30041 roots at the publication
+	// the reader had open (app.eventModalRoot), else at a containing index
+	// found by the lookup above, else at itself (a standalone note).
+	// A long-form document (30023 article, 30818 wiki, 30817 spec) is, like
+	// a 30040, its own root.
+	const LONGFORM_ROOTS = new Set([30023, 30818, 30817]);
+	const canAnnotate = $derived(
+		(n.kind === 30040 || n.kind === 30041 || LONGFORM_ROOTS.has(n.kind)) && !!addrRef
+	);
+	/** Where a note about this event belongs: a 30040 is its own root; a
+	 *  30041 roots at the publication the reader had open (app.eventModalRoot),
+	 *  else a containing index found by the lookup above, else itself (a
+	 *  standalone note). Shared by Annotate and Ask. */
+	function resolveAnchor(): {
+		root: string;
+		rootTitle: string | null;
+		roots?: { coord: string; title: string | null }[];
+		parent?: string;
+		parentTitle?: string | null;
+		parentEventId?: string;
+	} | null {
+		if (!canAnnotate || !addrRef) return null;
+		if (n.kind === 30040 || LONGFORM_ROOTS.has(n.kind)) return { root: addrRef, rootTitle: n.title ?? null };
+		const hint = app.eventModalRoot;
+		// Several versions of one index are one root — dedupe by coordinate.
+		const seen = new Set<string>();
+		const roots: { coord: string; title: string | null }[] = [];
+		for (const c of containingIndexes) {
+			const coord = `30040:${c.pubkey}:${c.d_tag}`;
+			if (seen.has(coord)) continue;
+			seen.add(coord);
+			roots.push({ coord, title: c.title || null });
+		}
+		let root: string;
+		let rootTitle: string | null;
+		if (hint && hint.coord !== addrRef) {
+			root = hint.coord;
+			rootTitle = hint.title;
+		} else if (roots.length > 0) {
+			root = roots[0].coord;
+			rootTitle = roots[0].title;
+		} else {
+			root = addrRef;
+			rootTitle = n.title ?? null;
+		}
+		return {
+			root,
+			rootTitle,
+			roots: roots.length > 1 ? roots : undefined,
+			parent: addrRef,
+			parentTitle: n.title ?? null,
+			parentEventId: n.id
+		};
+	}
+	function onAnnotateAction() {
+		const a = resolveAnchor();
+		if (!a) return;
+		app.insertionComposer = a;
+		onclose();
+	}
+	// Ask — open the "ask for notes" window on this place (a local request
+	// the user's agent answers; nothing is signed unless they choose to).
+	function onAskAction() {
+		const a = resolveAnchor();
+		if (!a) return;
+		// The section's own content, for the vocabulary output's word marking —
+		// only from a full event; a SearchResult's preview is truncated to
+		// 200 chars, so the window fetches the parent itself in that case.
+		const full = !('event_id' in event) && n.kind === 30041;
+		app.annotationRequest = full ? { ...a, content: n.content } : a;
+		onclose();
+	}
+
 	// Edit — reopen one of my replaceable (NIP-01 kind 0/3, 10000–19999) or
 	// addressable (30000–39999) events in the generic composer, tags and
 	// content prefilled, so publishing replaces it. Publication indexes and
@@ -456,8 +544,8 @@
 			? "Edit this replaceable event's tags and content in the composer and publish the replacement (yours only)"
 			: n.kind === 30041
 				? isOwnEvent
-					? 'Edit this section in place, in its publication — Sign republishes it'
-					: 'Edit this section in its publication — Sign publishes your copy and sends the author a merge request'
+					? 'Edit this section on its own — Sign republishes just this note'
+					: 'Edit this section on its own — Sign publishes your copy of this note and sends the author a merge request'
 				: n.kind === 30040
 					? 'Edit the whole publication, every section unlocked'
 					: isOwnEvent
@@ -492,16 +580,11 @@
 						pub = null;
 					}
 				}
+				// The publication is only placement (the edit's `index`); the
+				// composer holds this one section, so a missing index is fine.
 				const index = pub ? await fullEvent(pub.id) : null;
-				if (!index || index.kind !== 30040) {
-					app.pushToast(
-						"This section's publication isn't local — open the publication, then edit the section",
-						'info'
-					);
-					return;
-				}
 				onclose();
-				await app.editPublicationInComposer(index, { focus: ev });
+				app.editSectionInComposer(ev, index);
 			} else if (ev.kind === 30040) {
 				onclose();
 				await app.editPublicationInComposer(ev);
@@ -591,30 +674,18 @@
 		if (ok) shelveOpen = false;
 	}
 
-	let deleting = $state(false);
-	async function onDeleteAction() {
-		if (!isOwnEvent || deleting) return;
-		if (
-			!window.confirm(
-				'Publish a deletion request (NIP-09) for this event? tendrl hides it locally; relays that honor deletions will drop it.'
-			)
-		)
-			return;
-		deleting = true;
-		try {
-			const resp = await api.deleteDiscussion({ event_id: n.id, reason: 'deleted by author' });
-			app.pushToast(
-				resp.broadcast.total === 0
-					? 'Deletion recorded locally (no publish relays)'
-					: `Deletion requested (${resp.broadcast.successful}/${resp.broadcast.total} relays)`,
-				'success'
-			);
-			onclose();
-		} catch (e) {
-			app.pushToast(api.errorMessage(e, 'Delete failed'), 'error', 5000);
-		} finally {
-			deleting = false;
-		}
+	// Delete: the broadcast picker in delete mode, rooted here — this event
+	// and everything connected to it, nothing ticked; you pick which of
+	// your events to retract and on which relays, with a count before
+	// anything is signed (no browser dialog, never every publish relay).
+	function onDeleteAction() {
+		if (!isOwnEvent) return;
+		app.broadcastModal = {
+			...(dTag ? { coord: `${n.kind}:${n.pubkey}:${dTag}` } : { id: n.id }),
+			title: null,
+			mode: 'delete'
+		};
+		onclose();
 	}
 
 	function onModalKeydown(e: KeyboardEvent) {
@@ -674,6 +745,12 @@
 			} else if (k === 'c') {
 				e.preventDefault();
 				onCommentAction();
+			} else if (k === 'n' && canAnnotate) {
+				e.preventDefault();
+				onAskAction();
+			} else if (k === 'q' && canAnnotate) {
+				e.preventDefault();
+				onAnnotateAction();
 			} else if (k === 's' && canShelve) {
 				e.preventDefault();
 				void onShelveAction();
@@ -798,6 +875,19 @@
 		}
 	}
 
+	// A search hit carries a 200-char `preview`, never the content — copy
+	// the stored event's full content instead.
+	async function copyContent(): Promise<void> {
+		if (!('event_id' in event)) return copyText(event.content, 'Content');
+		try {
+			const full = (await api.getEvent(n.id, { policy: 'local_only' })).event as { content?: string } | null;
+			if (full?.content != null) return copyText(full.content, 'Content');
+		} catch {
+			/* fall through */
+		}
+		app.pushToast("Couldn't load the full content to copy", 'error');
+	}
+
 	function shortHex(s: string, head = 8, tail = 6): string {
 		if (s.length <= head + tail + 1) return s;
 		return `${s.slice(0, head)}…${s.slice(-tail)}`;
@@ -810,7 +900,9 @@
 		| { kind: 'event'; eventId: string }
 		| { kind: 'reader'; pubkey: string; d_tag: string; label: string | null }
 		| { kind: 'addr-nonindex'; addr: string }
-		| { kind: 'search'; query: string };
+		| { kind: 'search'; query: string }
+		/** An `r` tag holding a web URL — opens outward, never a filter. */
+		| { kind: 'link'; url: string };
 
 	function tagAction(tag: string[]): TagAction {
 		if (!Array.isArray(tag) || tag.length < 1) return { kind: 'none' };
@@ -841,18 +933,37 @@
 			}
 			return { kind: 'addr-nonindex', addr: value };
 		}
-		if (key === 'd') return { kind: 'search', query: `d:${value}` };
-		if (key === 't') return { kind: 'search', query: `t:${value}` };
-		// Generic tag filter — both single-char (NIP-01 short tags) and
-		// multi-char names (author, client, imeta, alt, …) are accepted by
-		// the parser (src/search.rs:506). The value must be whitespace-free
-		// and not start with `/`; otherwise fall through to a plain chip.
+		// An `r` tag holding a web URL is an outward link, not a filter.
+		if (key === 'r' && /^https?:\/\//i.test(value)) return { kind: 'link', url: value };
+		if (key === 'd') return { kind: 'search', query: `d:${quoteTagValue(value)}` };
+		if (key === 't') return { kind: 'search', query: `t:${quoteTagValue(value)}` };
+		// Generic tag filter — both single-char (NIP-01 short tags: `T`, `d`,
+		// `L`, …) and multi-char names (author, client, imeta, alt, …) are
+		// accepted by the parser (src/search.rs:506); single-letter names
+		// filter at the NIP-01 layer, longer ones post-filter the local
+		// store. A value with spaces is quoted (`T:"What's Up?"`); a
+		// paragraph-length value (summary, alt) stays a plain chip.
 		const validName = /^[A-Za-z][A-Za-z0-9_]*$/.test(key);
-		const validValue = !value.startsWith('/') && /^[^\s]+$/.test(value);
+		const validValue = !value.startsWith('/') && value.length <= 120;
 		if (validName && validValue) {
-			return { kind: 'search', query: `${key}:${value}` };
+			return { kind: 'search', query: `${key}:${quoteTagValue(value)}` };
 		}
 		return { kind: 'none' };
+	}
+
+	/** Search-DSL spelling of a tag value: bare when it has no whitespace or
+	 *  quotes, double-quoted otherwise. */
+	function quoteTagValue(value: string): string {
+		if (/^[^\s"]+$/.test(value)) return value;
+		return `"${value.replace(/"/g, '\\"')}"`;
+	}
+
+	/** Chip label: opaque ids (the nanoid `d`, 64-hex refs) and long values
+	 *  are shortened; the full value stays in the tooltip and the search. */
+	function chipLabel(key: string, value: string): string {
+		if (key === 'd') return value.length > 10 ? `${value.slice(0, 6)}…` : value;
+		if (isHex64(value)) return `${value.slice(0, 8)}…`;
+		return value.length > 40 ? `${value.slice(0, 38)}…` : value;
 	}
 
 	async function onTagClick(tag: string[]) {
@@ -863,6 +974,10 @@
 			pushBreadcrumb();
 			pendingNavTarget = action.eventId;
 			app.getEventForModal(action.eventId);
+			return;
+		}
+		if (action.kind === 'link') {
+			window.open(action.url, '_blank', 'noopener,noreferrer');
 			return;
 		}
 		if (action.kind === 'reader') {
@@ -906,9 +1021,13 @@
 
 	// Tags shown in the chip block — exclude the title tag (already in the
 	// header) and the d tag (rendered as the addr identifier above).
-	const tagChips = $derived(
-		n.tags.filter((t) => t[0] !== 'title' && t[0] !== 'd')
-	);
+	// `title` is the header; `d` leads the row as a button — searching it
+	// finds every version of this addressable event (and anything that
+	// reuses the identifier).
+	const tagChips = $derived([
+		...n.tags.filter((t) => t[0] === 'd'),
+		...n.tags.filter((t) => t[0] !== 'title' && t[0] !== 'd')
+	]);
 
 	// ===== Found on =====
 	// Relays this event has been seen on / broadcast to. The modal can't
@@ -1075,7 +1194,13 @@
 				{#if attachedOpen && attached}
 					<div class="evm__att-list">
 						{#each attached[attachedOpen] as ev (ev.id)}
-							<button class="evm__att-row" onclick={() => attNav(ev)} title="Open this event's menu">
+							<button
+								class="evm__att-row"
+								onclick={() => attNav(ev)}
+								title={ev.kind === 9802 && countsLabel(ev.id)
+									? `${countsLabel(ev.id)} — open this highlight's menu`
+									: "Open this event's menu"}
+							>
 								<span class="evm__att-rowwho"><ProfileName pubkey={ev.pubkey} /></span>
 								<span class="evm__att-rowlabel">{attLabel(ev)}</span>
 								<span class="evm__att-dim">{formatTime(ev.created_at)}</span>
@@ -1190,6 +1315,26 @@
 					<span class="evm__key">c</span>
 					<span class="evm__action-label">Comment</span>
 				</button>
+				{#if canAnnotate}
+					<button
+						class="evm__action"
+						onclick={onAskAction}
+						title="Annotate this place: ask your agent for notes, a kasten, vocabulary definitions, or an answer to your question — a local request it answers over MCP; the same window as annotate mode"
+					>
+						<span class="evm__key">n</span>
+						<span class="evm__action-label">Annotate</span>
+					</button>
+					<button
+						class="evm__action"
+						onclick={onAnnotateAction}
+						title={n.kind === 30040
+							? 'Write a note yourself and attach it to this publication — front matter, an appendix, or a margin note (NKBIP-01 insertion)'
+							: 'Write a note yourself and attach it to this section — a post-it, or a page inserted before/after it (NKBIP-01 insertion)'}
+					>
+						<span class="evm__key">q</span>
+						<span class="evm__action-label">Write a note</span>
+					</button>
+				{/if}
 				{#if canShelve}
 					<button
 						class="evm__action"
@@ -1226,11 +1371,10 @@
 					<button
 						class="evm__action evm__action--danger"
 						onclick={onDeleteAction}
-						disabled={deleting}
-						title="Publish a NIP-09 deletion request for this event (yours only)"
+						title="Delete — pick which of your events (this one and anything connected to it) to retract, and on which relays; NIP-09 deletion requests, signed only after you confirm"
 					>
 						<span class="evm__key">d</span>
-						<span class="evm__action-label">{deleting ? 'Deleting…' : 'Delete'}</span>
+						<span class="evm__action-label">Delete…</span>
 					</button>
 				{/if}
 			</div>
@@ -1428,26 +1572,28 @@
 					<div class="evm__chips" bind:this={tagsContainer} onkeydown={navTagChips} role="group">
 						{#each tagChips as tag, i (i)}
 							{@const action = tagAction(tag)}
-							{@const clickable = action.kind !== 'none'}
-							{#if clickable}
-								<!-- svelte-ignore a11y_click_events_have_key_events -->
+							{@const value = tag.slice(1).join(' ')}
+							<!-- Clicking a chip copies its value; the chip's own action
+							     (search / open / read / link) sits on the ↗ beside it. -->
+							<span class="evm__chip evm__chip--{tag[0]}">
 								<button
-									class="evm__chip evm__chip--{tag[0]} evm__chip--clickable"
-									onclick={() => onTagClick(tag)}
-									title="{tag[0]}: {tag[1] ?? ''}"
+									class="evm__chip-copy"
+									onclick={() => copyText(value, `${tag[0]} tag`)}
+									title="{tag[0]}: {value} — click to copy"
 								>
 									<span class="evm__chip-key">{tag[0]}</span>
-									<span class="evm__chip-val">{tag[1] ?? ''}</span>
+									<span class="evm__chip-val">{chipLabel(tag[0], tag[1] ?? '')}</span>
 								</button>
-							{:else}
-								<span
-									class="evm__chip evm__chip--{tag[0]}"
-									title="{tag[0]}: {tag[1] ?? ''}"
-								>
-									<span class="evm__chip-key">{tag[0]}</span>
-									<span class="evm__chip-val">{tag[1] ?? ''}</span>
-								</span>
-							{/if}
+								{#if action.kind !== 'none'}
+									<button
+										class="evm__chip-go"
+										onclick={() => onTagClick(tag)}
+										aria-label={action.kind === 'link' ? 'Open link' : action.kind === 'search' ? 'Search for it' : 'Open'}
+										title={action.kind === 'link' ? `open ${action.url}` : action.kind === 'search' ? `search ${action.query}` : 'open it'}
+										>↗</button
+									>
+								{/if}
+							</span>
 						{/each}
 					</div>
 				{/if}
@@ -1493,9 +1639,16 @@
 				</button>
 				<button
 					class="evm__raw-copy"
-					title="Copy raw event JSON"
-					onclick={() => copyText(JSON.stringify(event, null, 2), 'Raw JSON')}
-				>copy</button>
+					title="Copy the whole event as JSON"
+					onclick={() => copyText(JSON.stringify(event, null, 2), 'Event JSON')}
+				>copy event</button>
+				{#if n.content}
+					<button
+						class="evm__raw-copy"
+						title="Copy the event's content field"
+						onclick={copyContent}
+					>copy content</button>
+				{/if}
 			</div>
 			{#if rawOpen}
 				<pre class="evm__raw">{JSON.stringify(event, null, 2)}</pre>
@@ -1968,12 +2121,29 @@
 		font-size: var(--t-3xs);
 		max-width: 100%;
 	}
-	.evm__chip--clickable {
+	.evm__chip-copy,
+	.evm__chip-go {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 0;
+		padding: 0;
+		font: inherit;
+		color: inherit;
+		background: none;
+		border: none;
 		cursor: pointer;
 	}
-	.evm__chip--clickable:hover {
-		background: color-mix(in srgb, var(--id-yours) 18%, var(--border));
+	.evm__chip:has(.evm__chip-copy:hover) {
 		border-color: var(--id-yours);
+	}
+	.evm__chip-go {
+		padding-left: 4px;
+		border-left: 1px solid color-mix(in srgb, var(--fg-muted) 40%, transparent);
+		color: var(--fg-muted);
+	}
+	.evm__chip-go:hover {
+		color: var(--id-yours);
 	}
 	.evm__chip-key {
 		color: var(--fg-muted);

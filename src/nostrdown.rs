@@ -563,6 +563,92 @@ pub fn parse(content: &str) -> Vec<NostrdownRef> {
     refs
 }
 
+/// Which reference syntaxes a piece of content is read with, decided by the
+/// kind of the event it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefSyntax {
+    /// The nostrdown `{{ }}` / `[[ ]]` layer **and** NIP-27 `nostr:npub1…` /
+    /// `nostr:nprofile1…` mentions — documents (30041 sections and the rest).
+    Nostrdown,
+    /// NIP-27 `nostr:npub1…` / `nostr:nprofile1…` mentions only — social kinds
+    /// (kind-1 notes, kind-1111 comments) carry no nostrdown, so a literal
+    /// `{{…}}` in them stays text.
+    Nip27,
+}
+
+impl RefSyntax {
+    /// The syntax a kind's content is read with: 1 / 1111 → NIP-27 only;
+    /// anything else (or unknown) → nostrdown + NIP-27.
+    pub fn for_kind(kind: Option<u32>) -> Self {
+        match kind {
+            Some(1) | Some(1111) => RefSyntax::Nip27,
+            _ => RefSyntax::Nostrdown,
+        }
+    }
+}
+
+/// Every NIP-27 profile mention — `nostr:npub1…` / `nostr:nprofile1…` (the
+/// `nostr:` prefix is required; a bare npub is not a mention) — as a
+/// [`RefKind::Mention`] spanning the whole URI. Only entities that decode are
+/// kept, so a truncated or mistyped npub stays text. Pure.
+pub fn nip27_mentions(content: &str) -> Vec<NostrdownRef> {
+    let bytes = content.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 6 <= bytes.len() {
+        if !bytes[i..i + 6].eq_ignore_ascii_case(b"nostr:") {
+            i += 1;
+            continue;
+        }
+        // The entity runs over bech32's alphabet (ASCII alphanumerics).
+        let ent_start = i + 6;
+        let mut end = ent_start;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let entity = &content[ent_start..end];
+        let is_profile = matches!(
+            crate::nip19::decode(entity),
+            Ok(crate::nip19::Decoded::Npub { .. } | crate::nip19::Decoded::Nprofile { .. })
+        );
+        if is_profile {
+            out.push(NostrdownRef {
+                kind: RefKind::Mention,
+                target: entity.to_ascii_lowercase(),
+                raw_target: content[i..end].to_string(),
+                is_entity: true,
+                display: None,
+                start: i,
+                end,
+            });
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The references in `content` read with `syntax`, in source order: for
+/// [`RefSyntax::Nostrdown`] the `{{ }}` / `[[ ]]` tokens plus any NIP-27
+/// mention outside them (a `nostr:npub…` written inside a token belongs to
+/// the token); for [`RefSyntax::Nip27`] the mentions alone.
+pub fn parse_with(content: &str, syntax: RefSyntax) -> Vec<NostrdownRef> {
+    let mentions = nip27_mentions(content);
+    if syntax == RefSyntax::Nip27 {
+        return mentions;
+    }
+    let mut refs = parse(content);
+    if mentions.is_empty() {
+        return refs;
+    }
+    let outside: Vec<NostrdownRef> = mentions
+        .into_iter()
+        .filter(|m| !refs.iter().any(|r| m.start < r.end && r.start < m.end))
+        .collect();
+    refs.extend(outside);
+    refs.sort_by_key(|r| r.start);
+    refs
+}
+
 /// Derive the resolution/reference tags a composed event should carry for the
 /// `{{ }}` references in its content — the "tag resolution pattern". So the
 /// event self-describes its references and other clients can resolve them.
@@ -582,6 +668,58 @@ pub fn parse(content: &str) -> Vec<NostrdownRef> {
 /// - `{{embed:nevent/note}}` → `["q", id, relay?, pubkey?]` (NIP-18 quote)
 /// - `{{embed:npub/nprofile}}` → `["p", pubkey, relay?]`
 ///
+/// Every `http://` / `https://` URL in `content`, in order of first
+/// appearance, deduplicated, with trailing sentence punctuation and a
+/// closing bracket that the prose (not the URL) owns stripped. Markdown
+/// `[text](url)` and `<url>` forms are covered because the URL itself is
+/// scanned, not the markup around it. Pure.
+pub fn web_urls(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &content[i..];
+        let start = match (rest.starts_with("https://"), rest.starts_with("http://")) {
+            (true, _) | (_, true) => i,
+            _ => {
+                i += content[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                continue;
+            }
+        };
+        // The URL runs to whitespace or a delimiter that cannot be part of it.
+        let mut end = start;
+        for (off, ch) in content[start..].char_indices() {
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '^') {
+                break;
+            }
+            end = start + off + ch.len_utf8();
+        }
+        let mut url = &content[start..end];
+        // Strip what the sentence owns: trailing `.,;:!?` and an unbalanced
+        // closing `)` / `]` (a Wikipedia-style `(x)` inside the path stays).
+        loop {
+            let trimmed = url.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*'));
+            let trimmed = if trimmed.ends_with(')') && trimmed.matches('(').count() < trimmed.matches(')').count() {
+                &trimmed[..trimmed.len() - 1]
+            } else if trimmed.ends_with(']') && trimmed.matches('[').count() < trimmed.matches(']').count() {
+                &trimmed[..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            if trimmed.len() == url.len() {
+                break;
+            }
+            url = trimmed;
+        }
+        // A bare scheme with nothing after it is not a link.
+        if url.len() > "https://".len() && !out.iter().any(|u| u == url) {
+            out.push(url.to_string());
+        }
+        i = end.max(start + 1);
+    }
+    out
+}
+
 /// Deduplicated on (tag-name, value). Pure — NIP-19 decoding is IO-free.
 pub fn reference_tags(content: &str) -> Vec<Vec<String>> {
     use crate::nip19::Decoded;
@@ -594,6 +732,13 @@ pub fn reference_tags(content: &str) -> Vec<Vec<String>> {
             out.push(tag);
         }
     };
+    // Outward links first: every http(s) URL in the text becomes an `r` tag
+    // (NIP-01's reference tag, indexable, what clients render as a link
+    // row). Agent-written notes cite the web this way; the tag is what makes
+    // the citation visible without parsing prose.
+    for url in web_urls(content) {
+        push(&mut out, &mut seen, vec!["r".into(), url]);
+    }
     for r in parse(content) {
         match r.kind {
             RefKind::Wiki if !r.is_entity => push(&mut out, &mut seen, vec!["w".into(), r.target]),
@@ -734,9 +879,298 @@ pub fn reference_tags(content: &str) -> Vec<Vec<String>> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Relink: wrap terms as coordinate refs (plan Phase 5c, vocabulary requests)
+// ---------------------------------------------------------------------------
+
+/// One relink edit: the term, the coordinate it now points at, and the byte
+/// span of the *original* text that was wrapped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkedTerm {
+    pub term: String,
+    pub coordinate: String,
+    /// The occurrence as written in the text (case and spacing preserved).
+    pub display: String,
+    /// Byte span of the occurrence in the ORIGINAL content.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Which markup the content is in — decides what counts as a heading, a
+/// code span, or a native link that must not be rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelinkFormat {
+    Markdown,
+    Org,
+    Asciidoc,
+    Plain,
+}
+
+impl RelinkFormat {
+    /// From a section's `format` / `m` value (`markdown`, `org`, `asciidoc`,
+    /// `text/markdown`, `text/org`, …); anything else is plain.
+    pub fn from_name(name: Option<&str>) -> Self {
+        let n = name.unwrap_or("").trim().to_ascii_lowercase();
+        if n.contains("org") {
+            Self::Org
+        } else if n.contains("asciidoc") || n == "adoc" {
+            Self::Asciidoc
+        } else if n.contains("markdown") || n == "md" || n.is_empty() {
+            Self::Markdown
+        } else {
+            Self::Plain
+        }
+    }
+}
+
+/// Byte ranges of `content` that a relink must leave alone: fenced and
+/// indented code, inline code, headings, existing `{{ }}` / `[[ ]]` tokens,
+/// and the markup's own links (a term inside a link's text or URL stays).
+fn protected_spans(content: &str, format: RelinkFormat) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    // 1. existing nostrdown tokens (both grammars)
+    for r in parse(content) {
+        spans.push((r.start, r.end));
+    }
+    // 2. line-level: fences, headings, indented code
+    let mut in_fence: Option<&str> = None;
+    let mut pos = 0usize;
+    for line in content.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        let t = line.trim_end_matches(['\n', '\r']);
+        let tt = t.trim_start();
+        if let Some(close) = in_fence {
+            spans.push((start, pos));
+            let closed = match format {
+                RelinkFormat::Org => tt.to_ascii_lowercase().starts_with(close),
+                _ => tt.starts_with(close),
+            };
+            if closed {
+                in_fence = None;
+            }
+            continue;
+        }
+        let opens = match format {
+            RelinkFormat::Markdown | RelinkFormat::Plain => {
+                if tt.starts_with("```") {
+                    Some("```")
+                } else if tt.starts_with("~~~") {
+                    Some("~~~")
+                } else {
+                    None
+                }
+            }
+            RelinkFormat::Org => {
+                let l = tt.to_ascii_lowercase();
+                if l.starts_with("#+begin_src") || l.starts_with("#+begin_example") {
+                    Some("#+end_")
+                } else if l.starts_with("#+begin_export") {
+                    Some("#+end_export")
+                } else {
+                    None
+                }
+            }
+            RelinkFormat::Asciidoc => {
+                if tt.starts_with("----") {
+                    Some("----")
+                } else if tt.starts_with("....") {
+                    Some("....")
+                } else if tt.starts_with("```") {
+                    Some("```")
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(close) = opens {
+            in_fence = Some(close);
+            spans.push((start, pos));
+            continue;
+        }
+        let heading = match format {
+            RelinkFormat::Markdown => tt.starts_with('#'),
+            RelinkFormat::Org => t.starts_with('*') || tt.starts_with("#+"),
+            RelinkFormat::Asciidoc => tt.starts_with('=') || tt.starts_with(':'),
+            RelinkFormat::Plain => false,
+        };
+        let indented_code = matches!(format, RelinkFormat::Markdown)
+            && (line.starts_with("    ") || line.starts_with('\t'));
+        if heading || indented_code {
+            spans.push((start, pos));
+        }
+    }
+    // 3. inline: code spans and native links
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        // inline code: `…` (md/adoc), =…= / ~…~ (org)
+        let delim: Option<u8> = match (format, c) {
+            (RelinkFormat::Markdown | RelinkFormat::Asciidoc | RelinkFormat::Plain, b'`') => Some(b'`'),
+            (RelinkFormat::Org, b'=') | (RelinkFormat::Org, b'~') => {
+                // org verbatim only when the delimiter opens after whitespace / start
+                let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(';
+                if at_boundary { Some(c) } else { None }
+            }
+            _ => None,
+        };
+        if let Some(d) = delim {
+            if let Some(off) = content[i + 1..].find(d as char) {
+                let close = i + 1 + off;
+                // an org verbatim span must not cross a newline
+                if !(matches!(format, RelinkFormat::Org) && content[i..close].contains('\n')) {
+                    spans.push((i, close + 1));
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        // markdown / asciidoc links and images: [text](url), ![alt](url), link:url[text], https://…
+        if matches!(format, RelinkFormat::Markdown) && c == b'[' && !(i + 1 < bytes.len() && bytes[i + 1] == b'[') {
+            if let Some(cl) = content[i..].find("](") {
+                if let Some(end) = content[i + cl..].find(')') {
+                    spans.push((i, i + cl + end + 1));
+                    i += cl + end + 1;
+                    continue;
+                }
+            }
+        }
+        if matches!(format, RelinkFormat::Asciidoc) && content[i..].starts_with("link:") {
+            if let Some(end) = content[i..].find(']') {
+                spans.push((i, i + end + 1));
+                i += end + 1;
+                continue;
+            }
+        }
+        if content[i..].starts_with("http://") || content[i..].starts_with("https://") || content[i..].starts_with("nostr:") {
+            let end = content[i..]
+                .find(|ch: char| ch.is_whitespace() || ch == ')' || ch == ']' || ch == '>')
+                .map(|o| i + o)
+                .unwrap_or(content.len());
+            spans.push((i, end));
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    spans.sort_unstable();
+    spans
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Relink: wrap the **first** plain-text occurrence of each term in
+/// `content` as `{{ref:<coordinate>|<occurrence as written>}}`, skipping code,
+/// headings, native links and anything already inside a nostrdown token.
+/// Matching is case-insensitive on whole words, with any run of whitespace
+/// in the term matching any run of whitespace in the text. Terms are tried
+/// longest first so "epistemological anarchism" wins over "anarchism" when
+/// both are asked for. Returns the rewritten content and the edits made, in
+/// text order; a term that never occurs outside a protected span is simply
+/// absent from the edits. Pure.
+pub fn link_terms(content: &str, format: RelinkFormat, terms: &[(String, String)]) -> (String, Vec<LinkedTerm>) {
+    let protected = protected_spans(content, format);
+    // A term the text already references — a `{{ref:<that coordinate>|…}}`
+    // token, or any ref whose display text is the term — is done: the
+    // relink is "the first occurrence", not "every occurrence that is not
+    // yet a token", so a second pass changes nothing.
+    let existing = parse(content);
+    let already = |term: &str, coord: &str| {
+        existing.iter().any(|r| {
+            (matches!(r.kind, RefKind::Ref) && r.raw_target.eq_ignore_ascii_case(coord))
+                || r.display.as_deref().is_some_and(|d| d.trim().eq_ignore_ascii_case(term.trim()))
+        })
+    };
+    let in_protected = |s: usize, e: usize| protected.iter().any(|&(ps, pe)| s < pe && e > ps);
+    let lower = content.to_lowercase();
+    // to_lowercase can change byte lengths for some scripts; fall back to the
+    // original bytes for offset mapping when it does.
+    let hay: &str = if lower.len() == content.len() { &lower } else { content };
+    let mut ordered: Vec<&(String, String)> = terms.iter().filter(|(t, _)| !t.trim().is_empty()).collect();
+    ordered.sort_by_key(|(t, _)| std::cmp::Reverse(t.trim().len()));
+    let mut edits: Vec<LinkedTerm> = Vec::new();
+    for (term, coord) in ordered {
+        let words: Vec<String> = term.split_whitespace().map(|w| w.to_lowercase()).collect();
+        if words.is_empty() || already(term, coord) {
+            continue;
+        }
+        let mut from = 0usize;
+        let mut found: Option<(usize, usize)> = None;
+        while let Some(off) = hay[from..].find(words[0].as_str()) {
+            let start = from + off;
+            // whole-word start
+            if start > 0 && is_word_byte(hay.as_bytes()[start - 1]) {
+                from = start + 1;
+                continue;
+            }
+            // walk the remaining words across whitespace runs
+            let mut cur = start + words[0].len();
+            let mut ok = true;
+            for w in &words[1..] {
+                let ws_end = hay[cur..].find(|ch: char| !ch.is_whitespace()).map(|o| cur + o).unwrap_or(hay.len());
+                if ws_end == cur || !hay[ws_end..].starts_with(w.as_str()) {
+                    ok = false;
+                    break;
+                }
+                cur = ws_end + w.len();
+            }
+            if ok && cur < hay.len() && is_word_byte(hay.as_bytes()[cur]) {
+                ok = false;
+            }
+            if ok && !in_protected(start, cur) && !edits.iter().any(|e| start < e.end && cur > e.start) {
+                found = Some((start, cur));
+                break;
+            }
+            from = start + 1;
+        }
+        if let Some((s, e)) = found {
+            edits.push(LinkedTerm { term: term.clone(), coordinate: coord.clone(), display: content[s..e].to_string(), start: s, end: e });
+        }
+    }
+    edits.sort_by_key(|e| e.start);
+    let mut out = String::with_capacity(content.len() + edits.len() * 80);
+    let mut last = 0;
+    for e in &edits {
+        out.push_str(&content[last..e.start]);
+        out.push_str("{{ref:");
+        out.push_str(&e.coordinate);
+        out.push('|');
+        out.push_str(&e.display);
+        out.push_str("}}");
+        last = e.end;
+    }
+    out.push_str(&content[last..]);
+    (out, edits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_urls_scans_prose_and_markdown() {
+        let text = "See https://en.wikipedia.org/wiki/Normalization_(statistics). Also [the paper](https://arxiv.org/abs/1502.03167), <http://example.org/a?b=1&c=2>, and https://arxiv.org/abs/1502.03167 again; plus (https://docs.rs/nostr).";
+        assert_eq!(
+            web_urls(text),
+            vec![
+                "https://en.wikipedia.org/wiki/Normalization_(statistics)",
+                "https://arxiv.org/abs/1502.03167",
+                "http://example.org/a?b=1&c=2",
+                "https://docs.rs/nostr",
+            ]
+        );
+        assert!(web_urls("nothing here, https:// alone is not a link").is_empty());
+    }
+
+    #[test]
+    fn reference_tags_emit_r_for_web_urls() {
+        let tags = reference_tags("Read https://example.org/x and {{wiki:normalization}}.");
+        assert!(tags.contains(&vec!["r".to_string(), "https://example.org/x".to_string()]));
+        assert!(tags.contains(&vec!["w".to_string(), "normalization".to_string()]));
+    }
 
     fn one(content: &str) -> NostrdownRef {
         let refs = parse(content);
@@ -788,6 +1222,37 @@ mod tests {
         assert!(r.is_entity);
         assert_eq!(r.target, "nevent1qqs0abcdef");
         assert_eq!(r.display.as_deref(), Some("the linked event"));
+    }
+
+    #[test]
+    fn nip27_mentions_need_the_prefix_and_a_valid_profile_entity() {
+        let pk = "a".repeat(64);
+        let npub = crate::nip19::encode_npub(&pk).unwrap();
+        let text = format!("cc nostr:{npub}, and bare {npub} and nostr:npub1short nostr:note1xyz");
+        let ms = nip27_mentions(&text);
+        assert_eq!(ms.len(), 1);
+        let m = &ms[0];
+        assert_eq!(m.kind, RefKind::Mention);
+        assert_eq!(m.target, npub);
+        assert_eq!(&text[m.start..m.end], format!("nostr:{npub}"));
+    }
+
+    #[test]
+    fn parse_with_follows_the_kind() {
+        let pk = "b".repeat(64);
+        let npub = crate::nip19::encode_npub(&pk).unwrap();
+        let text = format!("{{{{@{npub}}}}} and nostr:{npub} and {{{{embed:nostr:{npub}}}}}");
+        // Documents: the token mention, the NIP-27 one, the embed — the
+        // `nostr:` inside the embed token is the token's, not a second mention.
+        let doc = parse_with(&text, RefSyntax::for_kind(Some(30041)));
+        let kinds: Vec<RefKind> = doc.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, vec![RefKind::Mention, RefKind::Mention, RefKind::Embed]);
+        // Comments: NIP-27 only — the `{{@…}}` stays text; the embed's inner
+        // `nostr:npub` still reads as a mention (no token claims it).
+        let comment = parse_with(&text, RefSyntax::for_kind(Some(1111)));
+        assert_eq!(comment.len(), 2);
+        assert!(comment.iter().all(|r| r.kind == RefKind::Mention));
+        assert!(!text[comment[0].start..comment[0].end].starts_with("{{"));
     }
 
     #[test]
@@ -1153,5 +1618,85 @@ mod tests {
         assert_eq!(normalize("Ñoño"), "ñoño");
         assert_eq!(normalize("日本語 Article"), "日本語-article");
         assert_eq!(normalize("a--b__c"), "a-b-c");
+    }
+
+    // ---- link_terms -------------------------------------------------------
+
+    fn t(term: &str, d: &str) -> (String, String) {
+        (term.to_string(), format!("30041:{}:{d}", "f".repeat(64)))
+    }
+
+    #[test]
+    fn link_terms_wraps_first_whole_word_occurrence_case_insensitively() {
+        let c = "Feyerabend's Epistemological anarchism holds. Later, epistemological anarchism again; anarchisms too.";
+        let (out, edits) = link_terms(c, RelinkFormat::Markdown, &[t("epistemological anarchism", "z2k7ab")]);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].display, "Epistemological anarchism");
+        assert!(out.starts_with("Feyerabend's {{ref:30041:"));
+        assert!(out.contains("|Epistemological anarchism}} holds. Later, epistemological anarchism again"));
+        // the ref is a real token the tokenizer reads back as an entity ref
+        let refs = parse(&out);
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].is_entity);
+        assert_eq!(refs[0].display.as_deref(), Some("Epistemological anarchism"));
+    }
+
+    #[test]
+    fn link_terms_skips_code_headings_links_and_existing_tokens() {
+        // (an existing token whose display IS the term would count as "already
+        // referenced" — see the idempotence test — so this one displays otherwise)
+        let c = "# incommensurability as a heading\n\nUse `incommensurability` in code, [incommensurability](https://x.y) in a link,\n{{ref:foo|see incommensurability above}} already, and here incommensurability at last.\n\n```\nincommensurability in a fence\n```\n";
+        let (out, edits) = link_terms(c, RelinkFormat::Markdown, &[t("incommensurability", "b9w1qe")]);
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert!(out.contains("and here {{ref:30041:"), "{out}");
+        assert!(out.contains("|incommensurability}} at last"));
+        assert!(out.contains("`incommensurability`"));
+        assert!(out.contains("[incommensurability](https://x.y)"));
+        assert!(out.contains("{{ref:foo|see incommensurability above}}"));
+        assert!(out.starts_with("# incommensurability as a heading"));
+    }
+
+    #[test]
+    fn link_terms_longest_term_wins_and_whitespace_runs_match() {
+        let c = "epistemological\nanarchism and plain anarchism.";
+        let (out, edits) = link_terms(c, RelinkFormat::Plain, &[t("anarchism", "a1"), t("epistemological anarchism", "b2")]);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].term, "epistemological anarchism");
+        assert_eq!(edits[0].display, "epistemological\nanarchism");
+        assert_eq!(edits[1].term, "anarchism");
+        assert!(out.ends_with("and plain {{ref:30041:" .to_string().as_str() ) || out.contains("plain {{ref:30041:"));
+        let tags = reference_tags(&out);
+        assert_eq!(tags.iter().filter(|t| t[0] == "a").count(), 2);
+    }
+
+    #[test]
+    fn link_terms_org_protects_verbatim_headings_and_src_blocks() {
+        let c = "* consistency condition\nThe =consistency condition= in verbatim; the consistency condition in prose.\n#+begin_src rust\nconsistency condition\n#+end_src\n";
+        let (out, edits) = link_terms(c, RelinkFormat::Org, &[t("consistency condition", "q7")]);
+        assert_eq!(edits.len(), 1);
+        assert!(out.contains("prose") && out.contains("; the {{ref:30041:"), "{out}");
+        assert!(out.contains("=consistency condition="));
+    }
+
+    #[test]
+    fn link_terms_is_idempotent_once_a_term_is_referenced() {
+        let c = "Their incommensurability is plain; incommensurability again.";
+        let (once, e1) = link_terms(c, RelinkFormat::Markdown, &[t("incommensurability", "b9w1qe")]);
+        assert_eq!(e1.len(), 1);
+        assert!(once.contains("plain; incommensurability again"), "the second occurrence stays plain");
+        let (twice, e2) = link_terms(&once, RelinkFormat::Markdown, &[t("incommensurability", "b9w1qe")]);
+        assert!(e2.is_empty(), "a referenced term is done: {e2:?}");
+        assert_eq!(twice, once);
+        // …and a ref to another definition of the same word counts too
+        let other = "{{ref:30041:abc:zz|Incommensurability}} and incommensurability.";
+        let (_, e3) = link_terms(other, RelinkFormat::Markdown, &[t("incommensurability", "b9w1qe")]);
+        assert!(e3.is_empty());
+    }
+
+    #[test]
+    fn link_terms_reports_nothing_for_an_absent_term() {
+        let (out, edits) = link_terms("nothing here", RelinkFormat::Markdown, &[t("absent", "x")]);
+        assert_eq!(out, "nothing here");
+        assert!(edits.is_empty());
     }
 }

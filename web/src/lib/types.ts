@@ -178,6 +178,8 @@ export type PubLoadEvent =
 			 *  collapsible summary drawer shows the root's. Optional so the
 			 *  parser tolerates older engines that don't emit it. */
 			summary?: string | null;
+			/** The index event's cover (`image` / `thumb` tag). */
+			image?: string | null;
 			is_root: boolean;
 			children: PubChildRef[];
 			/** Provenance from the index event itself — drives the reader
@@ -210,6 +212,9 @@ export type PubLoadEvent =
 			 *  pill in the reader outline + paginated/continuous header. */
 			relays?: string[];
 			signed?: boolean;
+			/** Outward web links — the leaf's `r` tags that are http(s) URLs,
+			 *  derived engine-side. */
+			links?: string[];
 			/** Declared content format (engine-canonical `m` mimetype), the
 			 *  format the reader should use (own, else inherited from the nearest
 			 *  enclosing 30040 that declares one), and where it came from. Tag-only
@@ -218,6 +223,10 @@ export type PubLoadEvent =
 			effective_format?: string | null;
 			format_source?: 'own' | 'kind' | 'inherited' | 'none';
 			format_from?: NAddr | null;
+			/** Explicit AsciiDoc anchors in `content` (`[#id]`, `[id=…]`,
+			 *  `anchor:id[]`) with UTF-8 byte offsets — for following a
+			 *  `<<id>>` across sections. Empty unless the format is AsciiDoc. */
+			anchors?: { id: string; start: number }[];
 	  }
 	| { type: 'error'; addr: NAddr; depth: number; message: string }
 	| { type: 'done'; total: number };
@@ -254,6 +263,12 @@ export interface LazySection {
 	 *  can leave it undefined; PoolStateBadges suppresses the pill on
 	 *  undefined. */
 	signed?: boolean;
+	/** Outward web links (the event's http(s) `r` tags), rendered as a
+	 *  link row under the section. */
+	links?: string[];
+	/** Explicit AsciiDoc anchors in `content` (UTF-8 byte offsets), from the
+	 *  leaf stream event — how a `<<id>>` finds its section. */
+	anchors?: { id: string; start: number }[];
 	/** NIP-54 fork marker — only meaningful for nested 30040 entries
 	 *  (sections never carry it). Drives the `fork` pill on the
 	 *  outline's nested-publication rows. */
@@ -608,19 +623,6 @@ export interface DocumentFile {
 	modified: number;
 }
 
-export interface ImportPage {
-	page_num: number;
-	title: string | null;
-	content: string;
-}
-
-export interface ImportResult {
-	filename: string;
-	format: string;
-	page_count: number;
-	pages: ImportPage[];
-}
-
 export interface EmbeddingStatusResponse {
 	enabled: boolean;
 	indexed_count: number;
@@ -639,6 +641,12 @@ export interface EmbeddingStatusResponse {
 	available_kinds: number[];
 	/** Whether retrieval + publishing auto-embed the configured kinds. */
 	auto_embed: boolean;
+	/** On-disk size of the downloaded model (0 = not downloaded). */
+	model_bytes?: number;
+	/** On-disk size of the vector index files. */
+	index_bytes?: number;
+	/** Set only on a delete-index / delete-model response. */
+	freed_bytes?: number;
 }
 
 /** GET /health — engine liveness + the running build's version. */
@@ -726,6 +734,15 @@ export interface PublishManifest {
 	/** True when >1 index is present — a nested tree. */
 	nested: boolean;
 	entries: PublishEntry[];
+	/** Set when `entries` are deletion targets: how many kind-5 requests
+	 *  name them, and the tag limit that sized the batches. */
+	deletion?: {
+		requests: number;
+		targets: number;
+		max_tags: number;
+		/** Where max_tags came from ("… reports max N tags" / "default 100 — … report no limit"). */
+		limit_note: string;
+	};
 }
 
 /** Events streamed from the engine over /api/v1/network/fetch-events. */
@@ -750,6 +767,9 @@ export type FetchEvent =
 			relays: string[];
 			event_ids: string[];
 			needs_confirmation: boolean;
+			/** More than the engine's bulk threshold (50) — asked in every
+			 *  network mode; confirm wants a click, not Enter. */
+			bulk?: boolean;
 			summary?: RequestSummary;
 			manifest?: PublishManifest;
 	  }

@@ -70,6 +70,8 @@ impl ContentMode {
         }
     }
 
+
+
     /// File extension for this content mode
     pub fn extension(&self) -> &'static str {
         match self {
@@ -417,4 +419,5 @@ mod tests {
         assert_eq!(ContentMode::AsciiDoc.mimetype(), "text/asciidoc");
         assert_eq!(ContentMode::from_mimetype("text/x-markdown"), Some(ContentMode::Markdown));
     }
+
 }

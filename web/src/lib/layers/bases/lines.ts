@@ -100,8 +100,15 @@ export function scanBareUrls(line: string, base: number, mask: Mask, out: StyleS
 		if (!mask.free(s, e)) continue;
 		mask.take(s, e);
 		push(out, base + s, base + e, 'url');
+		if (/^https?:/i.test(line.slice(s, e))) push(out, base + s, base + e, 'href');
 	}
 }
+
+/** The address a link opens — `href` spans mark the exact target text of a
+ *  web / mail link (never shown; RichContent turns the link into an anchor). */
+export const LINKABLE = /^(?:https?:\/\/|mailto:)/i;
+/** An image file by its path's extension. */
+export const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|avif|svg|bmp)(?:[?#].*)?$/i;
 
 /** Marker-delimited inline run (`*bold*`, `_em_`, `=verbatim=`…) with
  *  per-format boundary rules. Returns the closing index or -1. */

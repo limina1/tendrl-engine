@@ -1,4 +1,5 @@
 <script lang="ts">
+	import CoverImage from '$lib/components/CoverImage.svelte';
 	import { untrack } from 'svelte';
 	import { getAppState } from '$lib/state.svelte';
 	import ProfileName from '$lib/components/ProfileName.svelte';
@@ -418,6 +419,7 @@
 		     the left, the controls rail on the right. The rail is a
 		     fixed-width column so preview text can never run under
 		     the pills/menu, whatever the pane width. -->
+		{#if pub_item.image}<CoverImage url={pub_item.image} variant="thumb" />{/if}
 		<div class="row-main">
 			<span class="title">{pub_item.title ?? '[Untitled]'}</span>
 			{#if pub_item.summary}

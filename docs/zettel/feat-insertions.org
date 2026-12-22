@@ -1,0 +1,171 @@
+#+TITLE: Insertions — reader-attached sections
+#+TYPE: feature
+#+STATUS: implemented
+#+DATE: 2026-09-16
+
+The third member of the annotation family, built (plan Phase 3, branch
+=feat/insertions=). Highlights /quote/ a place, comments /discuss/ it, an
+*insertion* /adds structured text/ at it: a kind-30041 section carrying
+NIP-22's root/parent anchors (=A=/=K=/=P= for the publication, =a=/=k=/=p=
+for the section, optional =e= version pin) plus =["insert", "before"|"after"]=
+when it claims a place in the reading order. Spec:
+[[file:../../nips/NKBIP-01-insertions.org][NKBIP-01 insertions extension]];
+the idea and its resolved questions: [[file:idea-insertions.org][insertions]].
+
+* What exists
+
+- *Pure core* =src/publication/insertion.rs=: =InsertionAnchor= (parse off
+  tags — lenient: kinds/pubkeys fall back to the coordinates — and emit in
+  spec order), =Placement= (=attach= · =before= · =after=; a bad =insert=
+  value degrades to an annotation), =build_insertion_template= (=d= nanoid,
+  =title= + =T=, anchor tags, =format= for non-Markdown, extra tags such as
+  =context=), =promotion_slot= (before/after the parent's entry; root
+  =before= = front matter, =after= = appendix; an annotation suggests
+  right-after), =fork_index= — the spec's /copy process/: every tag
+  verbatim, the =a= spliced at the slot; same =d= when the signer owns the
+  index, else a minted =d= + =p= + =E= to the copied index (existing =E=
+  dropped so a derivative of a derivative points one hop back). Refuses a
+  coordinate already in the index.
+- *API* =src/api/insertions.rs=: =POST /api/v1/insertions= (+ =/preview=) —
+  =anchor {root, parent?, parent_event_id?, placement?}= + title/content/
+  format/context/tags, =sign_as= (user default · assistant), =broadcast=
+  (default true; false = sign and keep local). The parent version is pinned
+  from the local store when the caller does not name one. =POST
+  /insertions/load= — the =#A= pass: =root=, =authors=, =policy=, =relays=,
+  =mode_confirm=; Confirm-gated like a discussions pull; newest version per
+  coordinate; muted authors dropped; a result whose =A= is not the requested
+  root is discarded; each carries its parsed anchor; the response also
+  spells the same query in the search DSL (=A:<root> k:30041 by:…=) for the
+  annotations table. =POST /publication/fork= (+ =/preview=) — promotion:
+  =index=, =insertion= (coordinate or id), optional =slot= override,
+  =sign_as=. The preview says =derivative=, =slot=, =after=, =copied_tags=
+  and the signer it was computed for.
+- *Tools* (=tools.rs=, catalog 21): =list_insertions= (Network), =propose_
+  insertion= (ComposeWrite — signed as the assistant, local until
+  =publish=), =promote_insertion= (Publish, off by default — a new version of
+  the assistant's own index or a derivative under its key).
+- *Reader*: Tools → *load annotations* (scope toggle =mine= = you + your
+  assistant · =anyone=; =hide=) runs the pass on demand — never with the
+  tree stream ([[file:decision-insertions-load-on-demand.org][decision]]).
+  Each result renders as an =InsertionCard= under its anchor section (both
+  views; front matter / appendix on the index itself) — Direction B: a flat
+  margin card with a left =--id-local= bar, =sticky= skin behind Appearance
+  → Notes (=reading.notes=), and below 768 px it folds to a 44 px row that
+  expands in place (Direction C). A note whose coordinate is already in the
+  index is /promoted/ and renders as a section, not a card. =promote= on a
+  card previews the copy (new version vs derivative, slot, tags copied) and
+  publishes on one armed button; the owner's promotion reloads the reader.
+  A load survives a buffer switch (=insertionsLoaded= in =bufferState= →
+  local re-read on remount).
+- *Composer* =InsertionComposerModal=: one form behind the event menu's
+  *Write a note* (=q=; was *Annotate* until 2026-09-24 — =n= now opens the
+  request window) on any 30040/30041 — a section's ⋮ / =menu=, the =M= menu
+  (= the index: front matter / appendix / a note on the whole), or a
+  search result's menu. Anchor chips are read-only (root from the reader
+  that opened the menu, else a containing index — a select when there are
+  several — else the note itself: a standalone zettel is its own root);
+  placement seg; title; body + format; optional context; wire preview from
+  =/insertions/preview=; *sign · keep local* or *sign · broadcast*. Signs
+  as you. Draft memory on close, cleared by publish.
+- *Search*: insertions are 30041s — =A:<coord> k:30041=, =has:A=, =count:A=
+  all work unchanged (verified 2026-09-16).
+
+* Asking for them
+
+Annotate mode (Tools → *annotate mode*, no identity needed) turns a
+selection into a *request* — a local record with the anchor, the task,
+scope hints and the excerpt; the event menu's *Ask* (=q=) does the same
+from a click. Optionally signed by the user as a kind-30041 annotation
+on the section (=t: annotation-request=, anchored like any insertion) and
+broadcast; local by default. The user's own agent answers over MCP with
+=propose_insertion= — each note carries =["request", <coordinate>]=, which
+is what marks a signed request answered (=list_requests= merges records
+and signed requests and derives the status from those pointers) — and
+closes a record with =answer_request=. =insertions/load= tags each item
+=role: note | request= and =request= (the pointer) so the reader never
+reads tags: the request renders as a request card, the answering note
+wears an "↳ answers" chip. The window lists earlier requests here with
+their answers and opens the written notes.
+[[file:decision-requests-are-events.org][Decision]].
+
+* Live
+
+The engine announces its own store on =GET /api/v1/store/events= (SSE,
+=src/store_events.rs=): an =ingested= handle per event that lands in
+nostrdb (kind, id, coordinate, the =A= roots and =a= parents) and a
+=request= handle per request-record change. The reader subscribes
+(=web/src/lib/store-events.svelte.ts=) and, when a handle concerns its
+publication — anchored to it or a section of it, a request on it, a new
+version of one of its own events — re-reads that slice from the local
+store after a 300 ms debounce; the ask window re-lists its requests the
+same way. A note the agent writes over MCP is on the page within about
+half a second. Local only: nothing here opens a relay; live *relay*
+subscriptions are a separate step.
+
+* Styles
+
+A *writing style* is how the user wants notes written, saved as an event
+so it travels with the knowledge base: kind 30078 (NIP-78 app data,
+addressable), =t: tendrl-style=, a =title=, the instructions as content;
+signed by the user or the assistant, local unless broadcast
+(=POST/GET /api/v1/styles=, =src/api/styles.rs=). The ask window lists the
+local styles, previews the chosen one, and can write a new one inline.
+A request records the style (=style= + =style_title=; the signed request
+annotation carries =["style", <coord>]=), =list_requests= hands the agent the text as
+=style_instructions=, and every note written in answer carries the same
+=["style", <coord>]= tag — so "everything written in this style" is the
+tag search the card's ✎ pill and the request card's style line run
+(=style:<coord>=). Tools: =list_styles=; =propose_insertion= takes =style=.
+
+* Table
+
+Every note and request on a publication, on one surface beside the
+reader: the *annotations table*
+([[file:feat-annotations-table.org][feat-annotations-table]], plan Phase
+5b, design frozen 2026-09-17 in the Track 0 contract). One buffer kind
+=annotations:<root>=, opened from Tools → *table N* (a split on desktop,
+its own view on the phone); five layouts — by section · by author ·
+timeline · free · collective; the header is the same search DSL
+=insertions/load= already returns as =query= (=A:<root> k:30041 …=), so
+the table /is/ the spell this pass runs, with =count:by= author bars
+that filter it. Cards take the author's highlight colour; a request is a
+card with a badge; hover lights the section here, the =§n= chip scrolls
+it. For the table the load pass grows =since= and =counts= (root-wide
+histograms computed before the author filter, requests excluded) — the
+engine still owns which notes belong to the root and who wrote them; the
+web only arranges them.
+
+* Vocabulary requests, definitions, relink, merge requests (Phase 5c — built 2026-09-24)
+
+Built ([[file:idea-vocabulary-requests.org][idea]], [[file:../vocabulary-workflow.org][design]]):
+a third =output: vocabulary= whose answers are *definition* insertions
+(=t: definition=, one 30041 per term, opaque =d=), relinked into the
+text as ={{ref:<coord>|term}}= (engine-side =link_terms=), promoted per
+event into a glossary bundle when wanted; a non-owner's relink or
+promotion is a derivative plus a *kind-818 merge request*
+([[file:decision-merge-requests-818.org][decision]]), which reaches the
+owner as an *ask* ([[file:feat-notifications.org][notifications]]) rendered
+as an ordinary card under its target. Every event-creating modal ends in
+its unsigned JSON preview.
+
+* Not yet
+- "open in composer" hand-off from the composer modal (an anchored compose
+  item) and the capture-card /note/ variant door.
+- =/insertions/load= returns the DSL but does not /take/ a spell yet; the
+  table rebuilds its request from the parsed spell (=parseSpell=) instead.
+- Span anchoring ([[file:idea-annotation-anchoring.org][annotation anchoring]]).
+- The rest: [[file:../insertions-plan.org][plan]] § Open follow-ups
+  (live relay subscriptions, bundle indexes, cross-publication refs, …).
+
+* Related
+- [[file:index.org][Index]]
+- [[file:idea-insertions.org][Idea: insertions]] — the design and resolved questions
+- [[file:feat-discussions.org][Discussions & highlights]] — the two siblings
+- [[file:feat-reader.org][Reader]]
+- [[file:feat-assistant.org][AI assistant]] — =propose_insertion= is the zettel bubble's output shape
+- [[file:feat-annotations-table.org][Annotations table]] — every note on one surface; the load pass's =counts=
+- [[file:idea-vocabulary-requests.org][Vocabulary requests]] · [[file:decision-merge-requests-818.org][Merge requests are 818s]] · [[file:feat-notifications.org][Notifications]] — Phase 5c
+- [[file:decision-requests-are-events.org][Decision: requests are records, never a harness]] — the 30041 request + the =request= pointer
+- [[file:decision-insertions-load-on-demand.org][Decision: load on demand]]
+- [[file:decision-assistant-signs-own-key.org][Decision: the assistant signs with its own key]]
+- [[file:../insertions-plan.org][Plan]]

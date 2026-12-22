@@ -1,17 +1,30 @@
+<script module lang="ts">
+	// The nonce of the last table→reader jump this module applied
+	// (docs/annotations-table-contract.org). Module scope on purpose: a
+	// reader that remounts after a buffer switch must not replay a jump it
+	// already made, and a jump is never state — nothing renders from it.
+	let appliedJumpNonce = 0;
+	// Nonce of the last relink this reader reloaded for (module-scope: not
+	// view state, and never a $state read inside the effect's async path).
+	let appliedRelinkNonce = 0;
+</script>
+
 <script lang="ts">
 	import RefreshIcon from '$lib/components/RefreshIcon.svelte';
 	import { tick, untrack } from 'svelte';
 	import * as api from '$lib/api';
 	import { getAppState } from '$lib/state.svelte';
+	import { annotationsBufferId } from '$lib/components/annotations/table-model';
 	import ContinuousView from '$lib/components/ContinuousView.svelte';
 	import PaginatedView from '$lib/components/PaginatedView.svelte';
 	import FocusGraph, { type GraphNode } from '$lib/components/FocusGraph.svelte';
 	import SectionCard from '$lib/components/SectionCard.svelte';
 	import NoteView from '$lib/components/NoteView.svelte';
-	import type { NostrEvent } from '$lib/types';
+	import type { NostrEvent, SearchResult } from '$lib/types';
 	import ProfileName from '$lib/components/ProfileName.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
 	import { getActiveStore, type NavAction } from '../buffer-store.svelte';
+	import { onStoreEvent, concernsRoot, type StoreEvent } from '$lib/store-events.svelte';
 	import { shell } from '../shell.svelte';
 	import { DEFAULT_TREE_DEPTH, rememberDepth, rememberedDepth } from '$lib/reader-depth';
 	import { layers, bindMimetype, bindPublication, setHideMarkers } from '$lib/layers/store.svelte';
@@ -19,6 +32,7 @@
 	import { resolveLayer, type LayerPick } from '$lib/layers/resolve';
 	import { mobileNav } from '../mobile-nav.svelte';
 	import { ResolutionTracker } from '$lib/nostr/resolution-progress.svelte';
+	import { findAnchor, revealAnchor, utf8ToUtf16, type AnchorEntry } from '$lib/reader/xref';
 	import type {
 		LazySection,
 		NAddr,
@@ -48,6 +62,8 @@
 	import NarrationControls from '$lib/components/NarrationControls.svelte';
 	import * as nar from '$lib/narration.svelte';
 	import * as history from '$lib/history.svelte';
+	import CoverImage from '$lib/components/CoverImage.svelte';
+	import { readerActions } from '$lib/wm/reader-actions';
 	import HighlightsDrawer, {
 		type DrawerHighlight
 	} from '$lib/components/HighlightsDrawer.svelte';
@@ -85,6 +101,10 @@
 		publicationThreadsOpen: boolean;
 		treeOpen: boolean;
 		toolsOpen: boolean;
+		/** The reader asked for this publication's annotations once — a
+		 *  remount re-reads them from the local store (no relay pull). */
+		insertionsLoaded: boolean;
+		insertionsScope: 'mine' | 'anyone';
 		/** Which tools-sheet sections are expanded (actions by default). */
 		toolsSecs?: Record<string, boolean>;
 		/** Rendering-layer pick for this buffer: undefined = automatic (declared
@@ -95,33 +115,59 @@
 		 *  the scroll view's own container — whichever one actually scrolls in
 		 *  the current layout). Tracked live: a torn-down element reads 0. */
 		scroll: { content: number; continuous: number };
+		/** The highlights drawer: open, its filters, which authors are
+		 *  expanded and where the keyboard cursor was — so moving to another
+		 *  window (which unmounts this renderer) and back loses nothing. */
+		hl?: {
+			open: boolean;
+			labelFilter: string | null;
+			hidden: string[];
+			showOld: boolean;
+			expanded: string[];
+			cursor: string | null;
+		};
 	};
 	// Plain object, not $state — nothing renders from it; it is written on
 	// every scroll event and read once, in the teardown below.
 	const scrollTops = { content: 0, continuous: 0 };
 	// svelte-ignore state_referenced_locally
 	const savedView = store.bufferState.get(buffer.id) as ReaderViewState | undefined;
+	// Park the view state. Runs on teardown — and explicitly before a split
+	// (`openTable`), because replacing this leaf with a split node mounts
+	// the new reader instance before the old one tears down, so the
+	// teardown save would land after the remount had already read it.
+	function saveView() {
+		store.bufferState.set(buffer.id, {
+			viewMode,
+			currentSection,
+			treeDepth,
+			focusStack: $state.snapshot(focusStack),
+			focusMarker,
+			visitLog: $state.snapshot(visitLog),
+			visitIndex,
+			outlineExpanded: $state.snapshot(outlineExpanded),
+			continuousExpanded: $state.snapshot(continuousExpanded),
+			summaryOpen,
+			publicationThreadsOpen,
+			treeOpen,
+			toolsOpen,
+			insertionsLoaded,
+			insertionsScope,
+			toolsSecs: { ...toolsSecs },
+			layerPick,
+			scroll: { ...scrollTops },
+			hl: {
+				open: drawerOpen,
+				labelFilter: hlLabelFilter,
+				hidden: [...hlHiddenAuthors],
+				showOld: hlShowOld,
+				expanded: [...hlExpanded],
+				cursor: hlCursor
+			}
+		} satisfies ReaderViewState);
+	}
 	$effect(() => {
-		return () => {
-			store.bufferState.set(buffer.id, {
-				viewMode,
-				currentSection,
-				treeDepth,
-				focusStack: $state.snapshot(focusStack),
-				focusMarker,
-				visitLog: $state.snapshot(visitLog),
-				visitIndex,
-				outlineExpanded: $state.snapshot(outlineExpanded),
-				continuousExpanded: $state.snapshot(continuousExpanded),
-				summaryOpen,
-				publicationThreadsOpen,
-				treeOpen,
-				toolsOpen,
-				toolsSecs: { ...toolsSecs },
-				layerPick,
-				scroll: { ...scrollTops }
-			} satisfies ReaderViewState);
-		};
+		return () => saveView();
 	});
 
 	let publication = $state<PublicationDetail | null>(null);
@@ -211,6 +257,8 @@
 		/** summary/description tag off an index event — only the root's is
 		 *  surfaced (the reader's summary drawer). */
 		summary?: string | null;
+		/** The index event's cover — only the root's is shown (title card). */
+		image?: string | null;
 		isIndex: boolean;
 		content: string | null;
 		/** addr-keys of children, in tree order (from the index event). */
@@ -220,6 +268,8 @@
 		parentKey?: string;
 		status: 'pending' | 'loaded' | 'error';
 		error?: string;
+		/** Outward web links (http(s) `r` tags), engine-derived per leaf. */
+		links?: string[];
 		/** Provenance pulled from the matching PubLoadEvent. Stays undefined
 		 *  for stub children (the index event named them but their own
 		 *  Leaf/Index hasn't streamed yet) — PoolStateBadges suppresses the
@@ -233,6 +283,9 @@
 		 *  nearest enclosing index) — drives the rendering-layer decision. */
 		effectiveFormat?: string | null;
 		formatSource?: 'own' | 'kind' | 'inherited' | 'none';
+		/** Explicit AsciiDoc anchors (UTF-8 byte offsets) off the leaf event —
+		 *  carried onto the section so a `<<id>>` can find its target. */
+		anchors?: AnchorEntry[];
 	};
 	// Two reading modes — paged (one section per page) and scroll
 	// (continuous). The outline view is gone (2026-09-11): the § toc
@@ -315,6 +368,7 @@
 				for (const m of matched) byAddr[m].push(ev);
 			}
 			discussionEvents = byAddr;
+			hlPlacement = resp.highlight_placement ?? {};
 			void loadHighlightAttached(
 				resp.events.filter((ev) => ev.kind === 9802).map((ev) => ev.id)
 			);
@@ -351,12 +405,252 @@
 		void loadDiscussionCounts('local_only');
 	}
 
+	// --- NKBIP-01 insertions: loaded on demand, pointing at their anchor ---
+	// Never part of the tree stream (decision-insertions-load-on-demand):
+	// "load annotations" runs the engine's #A pass (Confirm-gated when it
+	// reaches relays); each result carries its anchor so the views can hang
+	// it under the right section. A note whose coordinate is already in the
+	// index has been promoted — it renders as a section, not a card.
+	let insertions = $state<api.LoadedInsertion[]>([]);
+	let insertionsLoaded = $state<boolean>(savedView?.insertionsLoaded ?? false);
+	let insertionsScope = $state<'mine' | 'anyone'>(savedView?.insertionsScope ?? 'mine');
+	let insertionsLoading = $state(false);
+	let insertionsQuery = $state<string | null>(null);
+	// Plain (non-reactive) bookkeeping for the loaders. The effects that
+	// trigger a load must never read state the load writes — an async
+	// loader called from an effect that also tracks its outputs re-fires on
+	// every write and floods the engine (the 2026-09 query-flood lesson;
+	// reproduced here as hundreds of /insertions/load calls per second).
+	const insBook = { inflight: false, loaded: savedView?.insertionsLoaded ?? false };
+	const insertionsByParent = $derived.by(() => {
+		const indexed = new Set(pristineSections.map((x) => addrKey(x.addr)));
+		const m: Record<string, api.LoadedInsertion[]> = {};
+		for (const i of insertions) {
+			if (indexed.has(i.coordinate)) continue;
+			// A signed annotation request is a 30041 too, but it is drawn by
+			// RequestCard from the merged request list — never a pending note.
+			if (i.role === 'request') continue;
+			(m[i.anchor.parent] ??= []).push(i);
+		}
+		return m;
+	});
+	const pendingInsertionCount = $derived(
+		Object.values(insertionsByParent).reduce((n, l) => n + l.length, 0)
+	);
+	function insertionsForSection(addr: { kind: number; pubkey: string; d_tag: string }) {
+		return insertionsByParent[addrKey(addr)] ?? [];
+	}
+	const rootInsertions = $derived.by(() => {
+		if (!publication) return { before: [], after: [] };
+		const tops = insertionsByParent[addrKey(publication.addr)] ?? [];
+		return {
+			before: tops.filter((i) => i.anchor.placement === 'before'),
+			after: tops.filter((i) => i.anchor.placement !== 'before')
+		};
+	});
+	// "mine" = the user's key + the assistant's, resolved at call time, plus
+	// whoever answered a request on this publication (the answerer's key is
+	// recorded on the answer, so the notes stay reachable after the assistant
+	// identity changes or a restart drops it). An empty list means anyone.
+	async function insertionAuthors(): Promise<string[]> {
+		if (insertionsScope === 'anyone') return [];
+		const out: string[] = [];
+		const me = app.identityStatus?.pubkey;
+		if (me) out.push(me);
+		try {
+			const a = await api.getAssistantIdentity();
+			if (a?.pubkey && !out.includes(a.pubkey)) out.push(a.pubkey);
+		} catch {
+			// No assistant identity — the user's own notes only.
+		}
+		for (const r of requests) {
+			const by = r.answer?.by;
+			if (by && !out.includes(by)) out.push(by);
+		}
+		return out;
+	}
+	async function loadInsertionsNow(policy: 'local_only' | 'fetch_always') {
+		if (!publication || insBook.inflight) return;
+		insBook.inflight = true;
+		insertionsLoading = true;
+		try {
+			const resp = await api.loadInsertions({
+				root: addrKey(publication.addr),
+				authors: await insertionAuthors(),
+				policy,
+				modeConfirm: policy !== 'local_only'
+			});
+			insertions = resp.insertions;
+			insertionsQuery = resp.query;
+			insBook.loaded = true;
+			insertionsLoaded = true;
+			const authors = new Set(resp.insertions.map((i) => i.event.pubkey));
+			if (authors.size > 0) prefetchAuthors([...authors]);
+		} catch (e) {
+			app.pushToast(api.errorMessage(e, 'Loading annotations failed'), 'error', 5000);
+		} finally {
+			insBook.inflight = false;
+			insertionsLoading = false;
+		}
+	}
+	function hideInsertions() {
+		insertions = [];
+		insBook.loaded = false;
+		insertionsLoaded = false;
+		insertionsQuery = null;
+	}
+	function openInsertionReader(ins: api.LoadedInsertion) {
+		const title = ins.event.tags.find((t) => t[0] === 'title')?.[1] ?? null;
+		store.openBuffer({
+			className: 'work',
+			buffer: {
+				id: `reader:event:${ins.event.id}`,
+				kind: 'reader',
+				label: 'section',
+				kicker: title ?? ins.event.id.slice(0, 8)
+			}
+		});
+	}
+	function onInsertionPromoted(resp: api.PromotionResponse) {
+		// The owner's promotion is a new version of this very index — reload
+		// so the note renders as a section. A derivative is another
+		// publication; it shows up in the feed under your key. A glossary
+		// change republishes the index only when it is the owner's (`index`
+		// set); otherwise the glossary lives under their key alone and the
+		// definition card just re-reads its `promoted` flag.
+		if (!publication) return;
+		if ('derivative' in resp && resp.derivative) return;
+		if ('glossary' in resp && !resp.index) {
+			void loadInsertionsNow('local_only');
+			return;
+		}
+		// load() restores a seen focus from focusCache without re-streaming;
+		// the index just changed, so evict it first.
+		focusCache.delete(focusKey(publication.addr.pubkey, publication.addr.d_tag));
+		void load();
+	}
+	// A relink signed new versions of this publication's sections (and maybe
+	// its index / glossary): the modal is portaled, so it signals root +
+	// nonce and the reader showing that root evicts its focus cache and
+	// re-streams the tree (the readerJump idiom, applied once).
+	$effect(() => {
+		const done = app.relinkDone;
+		untrack(() => {
+			if (!done || !publication || done.nonce <= appliedRelinkNonce) return;
+			if (!tableRoot || done.root !== tableRoot) return;
+			appliedRelinkNonce = done.nonce;
+			focusCache.delete(focusKey(publication.addr.pubkey, publication.addr.d_tag));
+			void load();
+		});
+	});
+	// An insertion published from the composer lands in the local store;
+	// re-read if this reader is showing annotations.
+	$effect(() => {
+		void app.insertionsVersion;
+		untrack(() => {
+			if (insBook.loaded) void loadInsertionsNow('local_only');
+		});
+	});
+
+	// --- Annotation requests: the question sits where the answer lands ---
+	// Local records (no relay, no confirm): read on mount and whenever the
+	// window or a card changes one. Rendered under the anchor section in
+	// both views, unsigned or signed alike.
+	let requests = $state<api.AnnotationRequest[]>([]);
+	const requestsByParent = $derived.by(() => {
+		const m: Record<string, api.AnnotationRequest[]> = {};
+		for (const r of requests) (m[r.parent] ??= []).push(r);
+		return m;
+	});
+	function requestsForSection(addr: { kind: number; pubkey: string; d_tag: string }) {
+		return requestsByParent[addrKey(addr)] ?? [];
+	}
+	const rootRequests = $derived(
+		publication ? (requestsByParent[addrKey(publication.addr)] ?? []) : []
+	);
+	async function loadRequests() {
+		if (!publication) return;
+		try {
+			const resp = await api.listRequests({ root: addrKey(publication.addr) });
+			requests = resp.requests;
+		} catch {
+			requests = [];
+		}
+		// An answered request is an ask the user made and someone fulfilled:
+		// its notes are wanted here, so read them from the local store (no
+		// relay, no confirm) when the reader is not already showing notes.
+		if (!insBook.loaded && requests.some((r) => r.status === 'answered')) {
+			void loadInsertionsNow('local_only');
+		}
+	}
+	// Re-read when the window or a card changed a request. The first read
+	// happens in the once-per-focus hydrate below, next to discussions.
+	$effect(() => {
+		void app.requestsVersion;
+		untrack(() => {
+			if (publication) void loadRequests();
+		});
+	});
+
+	// Live: the engine's store stream names what just landed. When a handle
+	// concerns this publication (anchored to it or to one of its sections, a
+	// request on it, a new version of one of its own events), re-read the
+	// affected slice from the local store after a short debounce. The
+	// listener is an event callback, not an effect, so the loaders' writes
+	// cannot re-trigger it (the query-flood lesson); the effect below only
+	// installs and removes it.
+	const liveTimers: Record<string, ReturnType<typeof setTimeout> | undefined> = {};
+	function liveDebounce(key: string, fn: () => void) {
+		clearTimeout(liveTimers[key]);
+		liveTimers[key] = setTimeout(fn, 300);
+	}
+	function onLiveStoreEvent(ev: StoreEvent) {
+		if (!publication) return;
+		const root = addrKey(publication.addr);
+		const mine =
+			concernsRoot(ev, root) ||
+			(ev.type === 'ingested' &&
+				pristineSections.some((s) => ev.addrs.includes(addrKey(s.addr)) || ev.coordinate === addrKey(s.addr)));
+		if (!mine) return;
+		if (ev.type === 'request') {
+			liveDebounce('requests', () => void loadRequests());
+			return;
+		}
+		if (ev.kind === 30041 || ev.kind === 30040) {
+			if (insBook.loaded) liveDebounce('insertions', () => void loadInsertionsNow('local_only'));
+			// A new version of one of the publication's own events: re-stream
+			// the tree so the page shows it (the focus cache would hide it).
+			if (ev.coordinate === root) {
+				focusCache.delete(focusKey(publication.addr.pubkey, publication.addr.d_tag));
+				liveDebounce('tree', () => void load());
+			}
+		}
+		if (ev.kind === 1111 || ev.kind === 9802) {
+			liveDebounce('discussions', () => refreshDiscussionsLocal());
+		}
+	}
+	$effect(() => onStoreEvent(onLiveStoreEvent));
 	// Highlighters (docs/highlighters-contract.org): the drawer's label filter
 	// also filters what the reader paints; a mark clicked in the text opens
 	// the drawer on it (`focusHighlight`, imperative).
-	let hlLabelFilter = $state<string | null>(null);
-	let drawerRef = $state<{ focusHighlight: (id: string) => void } | undefined>();
-	function passesLabelFilter(ev: { tags: string[][] }): boolean {
+	let hlLabelFilter = $state<string | null>(savedView?.hl?.labelFilter ?? null);
+	// Per-author visibility (the drawer's swatches) and whether highlights
+	// made on an old version of their section show at all (default: no).
+	let hlHiddenAuthors = $state<Set<string>>(new Set(savedView?.hl?.hidden ?? []));
+	let hlShowOld = $state(savedView?.hl?.showOld ?? false);
+	// The drawer's expanded authors + keyboard cursor (a highlight id or an
+	// author pubkey) — held here so they outlive the drawer's own mount.
+	let hlExpanded = $state<Set<string>>(new Set(savedView?.hl?.expanded ?? []));
+	let hlCursor = $state<string | null>(savedView?.hl?.cursor ?? null);
+	// Engine placement per highlight id: the section it renders in + whether
+	// it was made on an old version (discussions/list `highlight_placement`).
+	let hlPlacement = $state<Record<string, api.HighlightPlacement>>({});
+	let drawerRef = $state<
+		{ focusHighlight: (id: string) => void; focusList: () => void; hasFocus: () => boolean } | undefined
+	>();
+	function passesLabelFilter(ev: { id: string; pubkey: string; tags: string[][] }): boolean {
+		if (hlHiddenAuthors.has(ev.pubkey)) return false;
+		if (!hlShowOld && hlPlacement[ev.id]?.stale) return false;
 		return hlLabelFilter === null || (highlighterFromTags(ev.tags)?.label ?? '') === hlLabelFilter;
 	}
 	function onReaderClick(e: MouseEvent) {
@@ -609,9 +903,15 @@
 			// exact positions instead of substring-guessing.
 			out.push(highlightFromEvent(ev));
 		};
-		for (const ev of discussionEvents[addrKey(addr)] ?? []) push(ev);
+		const key = addrKey(addr);
+		for (const ev of discussionEvents[key] ?? []) push(ev);
 		if (publication) {
-			for (const ev of discussionEvents[addrKey(publication.addr)] ?? []) push(ev);
+			// A document-level highlight paints only in the section the engine
+			// placed it in (unplaced: offered to every section, as before).
+			for (const ev of discussionEvents[addrKey(publication.addr)] ?? []) {
+				const at = hlPlacement[ev.id]?.section;
+				if (at === undefined || at === key) push(ev);
+			}
 		}
 		return out;
 	}
@@ -637,10 +937,16 @@
 			seen.add(ev.id);
 			out.push({ ...highlightFromEvent(ev), created_at: ev.created_at });
 		};
-		for (const ev of discussionEvents[addrKey(addr)] ?? []) push(ev);
+		const key = addrKey(addr);
+		for (const ev of discussionEvents[key] ?? []) push(ev);
 		if (publication && content) {
 			for (const ev of discussionEvents[addrKey(publication.addr)] ?? []) {
 				if (ev.kind !== 9802) continue;
+				const at = hlPlacement[ev.id]?.section;
+				if (at !== undefined) {
+					if (at === key) push(ev);
+					continue;
+				}
 				const needle = (ev.content ?? '').trim().toLowerCase();
 				if (needle && content.includes(needle)) push(ev);
 			}
@@ -766,7 +1072,23 @@
 	// to the section addr whose content actually contains its text —
 	// that's what makes click-to-scroll work for publication-level
 	// highlights that don't carry a section addr themselves.
-	let drawerOpen = $state(false);
+	let drawerOpen = $state(savedView?.hl?.open ?? false);
+	// SPC t h (readerActions): open the drawer with the keyboard in it; from
+	// inside the drawer the same chord closes it and hands focus back.
+	function toggleHighlightsFromKeys() {
+		if (drawerOpen && drawerRef?.hasFocus()) {
+			drawerOpen = false;
+			(document.activeElement as HTMLElement | null)?.blur();
+			return;
+		}
+		drawerOpen = true;
+		requestAnimationFrame(() => drawerRef?.focusList());
+	}
+	$effect(() => {
+		const id = buffer.id;
+		readerActions.set(id, { toggleHighlights: toggleHighlightsFromKeys });
+		return () => readerActions.delete(id);
+	});
 	// Recordings drawer (kind-32176 narrations bound to this tree).
 	let narrationOpen = $state(false);
 	// The player's controls sit right above the pager (or the top of the
@@ -779,6 +1101,55 @@
 	const narrationSummary = $derived(
 		parsedAddr?.kind === 30040 ? nar.summary(parsedAddr.pubkey, parsedAddr.dTag) : { sections: 0, narrated: 0, recordings: 0 }
 	);
+	// ── AsciiDoc cross-references across sections ──────────────────────
+	// RichContent handles an anchor in its own section; any other `<<id>>`
+	// bubbles up as a `reader-xref` DOM event (so it crosses SectionCard
+	// without a prop chain). Look the id up in the sections' engine anchors,
+	// go to that section (continuous: load if pending + scrollToSection;
+	// paginated: gotoSection), then reveal + flash the anchor once the
+	// section's body is in the DOM. A plain listener, not a lifecycle hook.
+	let xrefSeq = 0;
+	function followXref(id: string): boolean {
+		const hit = findAnchor(pristineSections, id);
+		if (!hit) return false;
+		const idx = hit.index;
+		const sec = pristineSections[idx];
+		const key = addrKey(sec.addr);
+		if (viewMode === 'continuous') {
+			handleLoadSection(idx);
+			continuousView?.scrollToSection(idx);
+		} else if (idx !== currentSection) {
+			gotoSection(idx, 'teleport');
+			handleLoadSection(idx);
+		}
+		const seq = ++xrefSeq;
+		let tries = 0;
+		const attempt = () => {
+			if (seq !== xrefSeq) return; // a newer jump superseded this one
+			const cur = pristineSections[idx];
+			const body = contentWrap?.querySelector(
+				`[data-section-addr="${CSS.escape(key)}"] .section__main pre.section-content`
+			);
+			if (body && cur?.content) {
+				const [offset] = utf8ToUtf16(cur.content, [hit.start]);
+				if (revealAnchor(body, id, offset)) return;
+			}
+			if (++tries < 40) setTimeout(attempt, 75);
+		};
+		setTimeout(attempt, 60);
+		return true;
+	}
+	$effect(() => {
+		const el = contentWrap;
+		if (!el) return;
+		const onXref = (e: Event) => {
+			const detail = (e as CustomEvent<{ id: string; handled: boolean }>).detail;
+			if (detail && !detail.handled && followXref(detail.id)) detail.handled = true;
+		};
+		el.addEventListener('reader-xref', onXref);
+		return () => el.removeEventListener('reader-xref', onXref);
+	});
+
 	function goToSectionCoord(coord: string) {
 		const idx = sectionIndexForAddr(coord);
 		if (idx < 0) return;
@@ -932,8 +1303,9 @@
 		}
 		const out: DrawerHighlight[] = [];
 		for (const ev of byId.values()) {
-			const needle = (ev.content ?? '').trim().toLowerCase();
-			let sectionAddr: string | null = null;
+			const placed = hlPlacement[ev.id];
+			const needle = placed ? '' : (ev.content ?? '').trim().toLowerCase();
+			let sectionAddr: string | null = placed?.section ?? null;
 			if (needle) {
 				for (const s of pristineSections) {
 					if ((s.content ?? '').toLowerCase().includes(needle)) {
@@ -948,7 +1320,8 @@
 				content: ev.content ?? '',
 				created_at: ev.created_at,
 				section_addr: sectionAddr,
-				highlighter: highlighterFromTags(ev.tags)
+				highlighter: highlighterFromTags(ev.tags),
+				stale: placed?.stale ?? false
 			});
 		}
 		return out.sort((a, b) => b.created_at - a.created_at);
@@ -974,11 +1347,14 @@
 	function scrollToHighlight(highlightId: string, sectionAddr: string | null) {
 		// Step 1: if the highlight lives in a section the pager isn't
 		// currently showing, switch to it and into paginated view first.
+		// Scroll view stays scroll view: load + scroll the section in place.
 		if (sectionAddr) {
 			const idx = sectionIndexForAddr(sectionAddr);
-			if (idx >= 0 && currentSection !== idx) {
+			if (idx >= 0 && viewMode === 'continuous') {
+				handleLoadSection(idx);
+				continuousView?.scrollToSection(idx);
+			} else if (idx >= 0 && currentSection !== idx) {
 				currentSection = idx;
-				viewMode = 'paginated';
 			}
 		}
 		// Step 2: wait one frame so the DOM has settled, then locate the
@@ -986,16 +1362,23 @@
 		// selector — `data-hl-ids` is a space-separated id list for
 		// composite-highlight forward compatibility, even though today's
 		// segmenter only ever puts one id per mark.
-		requestAnimationFrame(() => {
-			const safeId = highlightId.replace(/"/g, '\\"');
-			const mark = document.querySelector<HTMLElement>(
+		// The section may still be loading / resolving its spans: retry a
+		// few frames before giving up (the section itself is in view).
+		const safeId = highlightId.replace(/"/g, '\\"');
+		let tries = 0;
+		const attempt = () => {
+			const mark = (contentWrap ?? document).querySelector<HTMLElement>(
 				`mark.hl-overlay[data-hl-ids~="${safeId}"]`
 			);
-			if (!mark) return;
+			if (!mark) {
+				if (++tries < 30) setTimeout(attempt, 80);
+				return;
+			}
 			mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
 			mark.classList.add('hl-flash');
 			setTimeout(() => mark.classList.remove('hl-flash'), 1200);
-		});
+		};
+		requestAnimationFrame(attempt);
 	}
 
 	// When parsedHighlightId is present, fetch the highlight event and
@@ -1322,7 +1705,7 @@
 				addr: root.addr,
 				title: root.title,
 				summary: root.summary ?? null,
-				image: null,
+				image: root.image ?? null,
 				author_pubkey: root.addr.pubkey,
 				version: null,
 				created_at: 0,
@@ -1357,9 +1740,11 @@
 					error: n.error,
 					relays: n.relays,
 					signed: n.signed,
+					links: n.links,
 					forked: n.forked,
 					effective_format: n.effectiveFormat ?? null,
-					format_source: n.formatSource ?? 'none'
+					format_source: n.formatSource ?? 'none',
+					anchors: n.anchors
 				});
 				if (ancestors.has(key)) return; // cycle — node shown, subtree cut
 				const next = new Set(ancestors).add(key);
@@ -1437,6 +1822,7 @@
 					addr: ev.addr,
 					title: ev.title,
 					summary: ev.summary ?? null,
+					image: ev.image ?? null,
 					isIndex: true,
 					status: 'loaded',
 					childKeys: ev.children.map((c) => addrKey(c.addr)),
@@ -1485,8 +1871,10 @@
 					status: 'loaded',
 					relays: ev.relays ?? [],
 					signed: ev.signed ?? true,
+					links: ev.links ?? [],
 					effectiveFormat: ev.effective_format ?? null,
-					formatSource: ev.format_source ?? 'none'
+					formatSource: ev.format_source ?? 'none',
+					anchors: ev.anchors ?? []
 				});
 				inHorizon.add(k);
 				resolvedCount++;
@@ -1893,6 +2281,10 @@
 		discussionLoadedKey = key;
 		untrack(async () => {
 			await loadDiscussionCounts('local_only');
+			if (insBook.loaded && insertions.length === 0) {
+				await loadInsertionsNow('local_only');
+			}
+			await loadRequests();
 			if (app.networkStatus?.mode === 'auto') {
 				refreshDiscussions();
 			}
@@ -2056,6 +2448,9 @@
 			console.warn('[ReaderBuffer] backfill failed', e);
 		} finally {
 			backfillingAll = false;
+			// The same pull brings the attached notes: the #A pass over relays
+			// (Confirm-gated in Confirm mode), then a local re-read shows them.
+			void loadInsertionsNow('fetch_always');
 		}
 	}
 
@@ -2064,18 +2459,29 @@
 	// link opens the corresponding section event. All three resolve via
 	// the addressable coordinate, so they handle replaceable updates the
 	// same way (newest event for that (kind, pubkey, d) wins).
+	// The event menu's Annotate needs to know which publication it was
+	// opened from — a section can sit in several indexes.
+	function hintModalRoot() {
+		app.eventModalRoot = publication
+			? { coord: addrKey(publication.addr), title: publication.title }
+			: null;
+	}
+
 	function openPublicationJson() {
 		if (!publication) return;
+		hintModalRoot();
 		app.openAddressableInModal(publication.addr);
 	}
 
 	function openSectionJsonByIndex(index: number) {
 		const s = pristineSections[index];
 		if (!s) return;
+		hintModalRoot();
 		app.openAddressableInModal(s.addr);
 	}
 
 	function openSectionJsonBySection(s: { addr: { kind: number; pubkey: string; d_tag: string } }) {
+		hintModalRoot();
 		app.openAddressableInModal(s.addr);
 	}
 
@@ -2330,6 +2736,131 @@
 
 	// The scrollable content column (keyboard top/bottom in scroll view).
 	let contentWrap: HTMLDivElement | undefined = $state();
+
+	// --- Annotations table ↔ this reader (docs/annotations-table-contract.org) ---
+	// The root the table is keyed on is the publication this reader shows —
+	// the same coordinate its notes are loaded against (`A:<root>`), so a
+	// refocus into a nested index tables that index.
+	const tableRoot = $derived(publication ? addrKey(publication.addr) : null);
+	// M → annotate → the window: open the request window (notes · kasten ·
+	// vocabulary — the same one annotate mode's capture card and the section
+	// menu's `n` open) on the current section, or on the publication itself
+	// when there is none yet. The window fetches the section's content when
+	// the tree row has none.
+	function annotateCurrent() {
+		if (!publication || !tableRoot) return;
+		const s = pristineSections[currentSection];
+		const parent = s?.addr && s.addr.kind === 30041 ? addrKey(s.addr) : undefined;
+		app.annotationRequest = {
+			root: tableRoot,
+			rootTitle: publication.title ?? null,
+			parent,
+			parentTitle: parent ? (s?.title ?? null) : null,
+			content: parent && s?.content ? s.content : undefined
+		};
+	}
+	// A section title's "n annotate" (both views): the same window, on that
+	// section rather than the current one.
+	function annotateSection(s: LazySection) {
+		if (!publication || !tableRoot) return;
+		const parent = s.addr && s.addr.kind === 30041 ? addrKey(s.addr) : undefined;
+		app.annotationRequest = {
+			root: tableRoot,
+			rootTitle: publication.title ?? null,
+			parent,
+			parentTitle: parent ? (s.title ?? null) : null,
+			content: parent && s.content ? s.content : undefined
+		};
+	}
+	const tableNoteCount = $derived(insertionsLoaded ? pendingInsertionCount : null);
+
+	type TreeNode = { type: 'leaf'; buffer: Buffer } | { type: 'split'; children: TreeNode[] };
+	function leafPathOf(tree: TreeNode, id: string, prefix: number[] = []): number[] | null {
+		if (tree.type === 'leaf') return tree.buffer.id === id ? prefix : null;
+		for (let i = 0; i < tree.children.length; i++) {
+			const p = leafPathOf(tree.children[i], id, [...prefix, i]);
+			if (p) return p;
+		}
+		return null;
+	}
+	// Desktop: split THIS reader's window (reader | table) — or focus the
+	// table when it is already a window in the same slot. Mobile: the table
+	// is the focused work buffer, listed in the drawer. The buffer is
+	// registered in `openBuffers` either way so the switcher and kill paths
+	// see it (splitFocused only edits the tree).
+	function openTable() {
+		const root = tableRoot;
+		if (!root) {
+			app.pushToast('Open a publication in a reader first', 'info');
+			return;
+		}
+		const buf: Buffer = {
+			id: annotationsBufferId(root),
+			kind: 'annotations',
+			label: 'annotations',
+			kicker: publication?.title || buffer.kicker || 'table'
+		};
+		if (shell.mode === 'mobile') {
+			store.openBuffer({ className: 'work', buffer: buf });
+			return;
+		}
+		if (!store.openBuffers.some((b) => b.buffer.id === buf.id)) {
+			store.openBuffers = [...store.openBuffers, { className: 'work', buffer: buf }];
+		}
+		// Put focus on this reader's own window first so the split lands
+		// beside it, not beside whatever pane happened to be focused.
+		for (const pos of Object.keys(store.slotTrees) as (keyof typeof store.slotTrees)[]) {
+			const tree = store.slotTrees[pos] as TreeNode | undefined;
+			if (!tree) continue;
+			const here = leafPathOf(tree, buffer.id);
+			if (!here) continue;
+			const there = leafPathOf(tree, buf.id);
+			store.focusedLeafPath = { ...store.focusedLeafPath, [pos]: there ?? here };
+			store.focusSlot(pos);
+			if (there) {
+				store.flash(pos);
+				return;
+			}
+			break;
+		}
+		// 'v' is the side-by-side split in this WM (`.split--v` = row; 'h'
+		// stacks): reader | table. The split remounts this reader — park its
+		// view first so it comes back in the same mode with its notes shown.
+		saveView();
+		store.splitFocused(buf, 'v');
+	}
+
+	// A table card's `§n` chip asked this reader to show its anchor. The
+	// effect tracks the jump and the section count (a jump can arrive
+	// before the tree has streamed — on mobile the reader remounts on the
+	// switch); everything else is read untracked, and nothing here starts a
+	// loader. The root coordinate means the top of the document.
+	$effect(() => {
+		const jump = app.readerJump;
+		const ready = sections.length > 0;
+		untrack(() => {
+			if (!jump || !ready || jump.nonce <= appliedJumpNonce) return;
+			if (!tableRoot || jump.root !== tableRoot) return;
+			appliedJumpNonce = jump.nonce;
+			const i = jump.addr === tableRoot ? 0 : sections.findIndex((s) => addrKey(s.addr) === jump.addr);
+			if (i < 0) return;
+			gotoSection(i, 'teleport');
+			if (viewMode === 'continuous') {
+				tick().then(() => {
+					if (jump.addr === tableRoot) continuousView?.scrollTo(0);
+					else continuousView?.scrollToSection(i);
+				});
+			} else if (contentWrap) {
+				contentWrap.scrollTop = 0;
+			}
+		});
+	});
+
+	// Hovering a table card lights its anchor section here.
+	const hotAddr = $derived(
+		app.hoverAnchor && tableRoot && app.hoverAnchor.root === tableRoot ? app.hoverAnchor : null
+	);
+
 </script>
 
 <!-- Swipe is supplementary — the § toc button is the accessible path. -->
@@ -2340,6 +2871,7 @@
 	ontouchstart={onReaderTouchStart}
 	ontouchend={onReaderTouchEnd}
 	onclick={onReaderClick}
+	data-hl-click="drawer"
 >
 	<div class="toolbar" data-tour="reader-toolbar" style:display={note ? 'none' : undefined}>
 		{#if showTocButton}
@@ -2499,6 +3031,22 @@
 							: 'Sign in to highlight'}
 					>highlight mode{app.highlightMode ? ' ●' : ''}</button>
 					<button
+						class="hl-mode-pill"
+						class:hl-mode-pill--on={app.annotateMode}
+						onclick={() => app.toggleAnnotateMode()}
+						title={app.annotateMode
+							? 'Annotate mode is ON — select a passage to ask for notes about it. Click to turn off.'
+							: 'Turn on annotate mode: select a passage to ask your agent for notes about it (a local request; no identity needed)'}
+					>annotate mode{app.annotateMode ? ' ●' : ''}</button>
+					<button
+						class="ins-annotate"
+						onclick={annotateCurrent}
+						disabled={!publication}
+						title={pristineSections[currentSection]?.addr?.kind === 30041
+							? `Annotate §${currentSection + 1}: ask for notes, a kasten, or vocabulary definitions on this section (the section menu's n)`
+							: 'Annotate the publication itself: front matter, an appendix, or a note on the whole'}
+					>annotate {pristineSections[currentSection]?.addr?.kind === 30041 ? `§${currentSection + 1}` : 'the publication'} <span class="tools-key">n</span></button>
+					<button
 						class:active={publicationThreadsOpen}
 						onclick={() => (publicationThreadsOpen = !publicationThreadsOpen)}
 						aria-expanded={publicationThreadsOpen}
@@ -2512,6 +3060,37 @@
 						disabled={!publication}
 						title="Highlights drawer — grouped by author, click to scroll"
 					>highlights {discussionLoading ? '…' : totalDiscussion.highlights}</button>
+					<button
+						class:active={insertionsLoaded}
+						onclick={() => loadInsertionsNow('local_only')}
+						disabled={!publication || insertionsLoading}
+						title={insertionsLoaded
+							? `Showing ${pendingInsertionCount} attached note(s) from the local store — click to re-read${insertionsQuery ? ` (${insertionsQuery})` : ''}. "fetch from relays" pulls new ones.`
+							: 'Show annotations — notes and inserted pages attached to this publication by ' +
+								(insertionsScope === 'mine' ? 'you and your assistant' : 'anyone') +
+								', from the local store. "fetch from relays" pulls new ones; never part of the index.'}
+					>{insertionsLoading ? '…' : insertionsLoaded ? `annotations ${pendingInsertionCount}` : 'show annotations'}</button>
+					<button
+						class="ins-table"
+						onclick={openTable}
+						disabled={!publication}
+						title={shell.mode === 'mobile'
+							? 'Open the annotations table for this publication — by section, by author, timeline, collective'
+							: 'Open the annotations table beside this reader — by section, by author, timeline, free, collective'}
+					>{tableNoteCount === null ? 'table' : `table ${tableNoteCount}`}</button>
+					<button
+						class="ins-scope"
+						onclick={() => (insertionsScope = insertionsScope === 'mine' ? 'anyone' : 'mine')}
+						disabled={insertionsLoading}
+						title="Whose annotations the next load asks for: yours + your assistant's, or anyone's"
+					>{insertionsScope === 'mine' ? 'mine' : 'anyone'}</button>
+					{#if insertionsLoaded}
+						<button
+							class="ins-scope"
+							onclick={hideInsertions}
+							title="Hide the loaded annotations (they stay in the local store)"
+						>hide</button>
+					{/if}
 					{#if parsedAddr?.kind === 30040}
 						<button
 							class:active={narrationOpen}
@@ -2531,7 +3110,7 @@
 								: 'Sign in to narrate'}
 						>narrate</button>
 					{/if}
-					{#if publication?.summary}
+					{#if publication?.summary || publication?.image}
 						<button
 							class:active={summaryOpen}
 							onclick={() => (summaryOpen = !summaryOpen)}
@@ -2576,7 +3155,7 @@
 							class="title-fetch"
 							onclick={backfillAll}
 							disabled={backfillingAll}
-							title="Fetch this publication's index + backfill all missing sections from relays"
+							title="Fetch this publication's index + backfill all missing sections from relays, then pull its annotations ({insertionsScope}) and comments"
 						><RefreshIcon spinning={backfillingAll} /> fetch from relays</button>
 					{/if}
 					<button
@@ -2783,9 +3362,42 @@
 				onclose={() => (graphOpen = false)}
 			/>
 		{/if}
-		{#if publication}
-			{#if publication.summary && summaryOpen}
-				<p class="title-summary">{publication.summary}</p>
+		{#if publication && (publication.summary || publication.image)}
+			<!-- Title card: the cover (its `image` tag, host-gated) beside the
+			     summary, folded to one chip with ▴ (the tools sheet's
+			     `summary` toggle drives the same state). -->
+			{#if summaryOpen}
+				<!-- The whole card folds on click (not when the click ends a text
+				     selection; the cover's show / always stop their own clicks). -->
+				<div
+					class="title-card"
+					role="button"
+					tabindex="0"
+					aria-expanded="true"
+					title="Fold the cover and summary"
+					onclick={() => {
+						const sel = window.getSelection();
+						if (sel && !sel.isCollapsed) return;
+						summaryOpen = false;
+					}}
+					onkeydown={(e) => {
+						if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+						e.preventDefault();
+						summaryOpen = false;
+					}}
+				>
+					{#if publication.image}<CoverImage url={publication.image} variant="cover" />{/if}
+					{#if publication.summary}<p class="title-summary">{publication.summary}</p>{/if}
+					<span class="title-card__fold" aria-hidden="true">▴</span>
+				</div>
+			{:else}
+				<button
+					class="title-card__unfold"
+					onclick={() => (summaryOpen = true)}
+					aria-expanded="false"
+					title="Show the cover and summary"
+					>▾ {[publication.image ? 'cover' : '', publication.summary ? 'summary' : ''].filter(Boolean).join(' · ')}</button
+				>
 			{/if}
 		{/if}
 		{#if highlightText !== null}
@@ -2801,7 +3413,11 @@
 				{/if}
 			</div>
 		{/if}
-		<HighlightCapture getContent={highlightContentFor} onposted={refreshDiscussionsLocal} />
+		<HighlightCapture
+			getContent={highlightContentFor}
+			onposted={refreshDiscussionsLocal}
+			root={publication ? addrKey(publication.addr) : undefined}
+		/>
 		{#if publication && publicationThreadsOpen}
 			<!-- Discussion body — opened by the title row's chip; everything
 			     (scan summary, threads, reply box) lives behind that caret. -->
@@ -2870,7 +3486,7 @@
 			</div>
 		{/if}
 		<div
-			class="content"
+			class="content rd-content"
 			class:content--paged={viewMode !== 'continuous'}
 			bind:this={contentWrap}
 			onscroll={() => (scrollTops.content = contentWrap?.scrollTop ?? 0)}
@@ -2896,6 +3512,15 @@
 					forceSource={layerForce}
 					threadsFor={threadsForSection}
 					focusedCommentId={parsedFocusCommentId}
+					insertionsFor={insertionsLoaded ? insertionsForSection : null}
+					rootInsertions={insertionsLoaded ? rootInsertions : null}
+					onopeninsertion={openInsertionReader}
+					oninsertionpromoted={onInsertionPromoted}
+					requestsFor={requestsForSection}
+					{rootRequests}
+					onrequestschanged={loadRequests}
+					{hotAddr}
+					onannotate={isDraftMode ? undefined : annotateSection}
 					{resolution}
 				/>
 			{:else}
@@ -2914,6 +3539,15 @@
 					forceSource={layerForce}
 					threadsFor={threadsForSection}
 					focusedCommentId={parsedFocusCommentId}
+					insertionsFor={insertionsLoaded ? insertionsForSection : null}
+					rootInsertions={insertionsLoaded ? rootInsertions : null}
+					onopeninsertion={openInsertionReader}
+					oninsertionpromoted={onInsertionPromoted}
+					requestsFor={requestsForSection}
+					{rootRequests}
+					onrequestschanged={loadRequests}
+					{hotAddr}
+					onannotate={isDraftMode ? undefined : annotateSection}
 					publicationAtag={`${publication.addr.kind}:${publication.addr.pubkey}:${publication.addr.d_tag}`}
 					{resolution}
 				/>
@@ -2973,12 +3607,16 @@
 	<HighlightsDrawer
 		highlights={drawerScoped}
 		scope={pageAddr === null ? null : 'this page'}
-		open={drawerOpen}
+		open={drawerOpen && !app.eventModalData}
 		onclose={() => (drawerOpen = false)}
 		onnavigate={scrollToHighlight}
 		mypubkey={app.identityStatus?.pubkey ?? null}
 		bind:this={drawerRef}
 		bind:labelFilter={hlLabelFilter}
+		bind:hiddenAuthors={hlHiddenAuthors}
+		bind:showOld={hlShowOld}
+		bind:expanded={hlExpanded}
+		bind:cursor={hlCursor}
 		onrestyle={canSignNow ? restyleHighlight : null}
 		onadopt={adoptHighlighter}
 		ondelete={canSignNow ? deleteHighlight : null}
@@ -2986,6 +3624,8 @@
 		canSign={canSignNow}
 		oncomment={commentOnHighlight}
 		onannotate={annotateHighlight}
+		onmenu={(id) => void app.handleViewJson({ event_id: id } as SearchResult)}
+		onprofile={(pk) => app.handleViewProfile(pk)}
 		onrefresh={async () => {
 			const authors = new Set<string>(drawerHighlights.map((h) => h.pubkey));
 			if (authors.size > 0) await refreshAuthors([...authors]);
@@ -3277,18 +3917,58 @@
 		font-family: var(--font-mono);
 		color: var(--base5);
 	}
-	.title-summary {
-		margin: 0;
+	.title-card {
+		cursor: pointer;
+		display: flex;
+		align-items: flex-start;
+		gap: 12px;
 		padding: 4px var(--s-3) 8px;
 		border-bottom: 1px solid var(--panel-border);
+		flex-shrink: 0;
+	}
+	.title-card__fold,
+	.title-card__unfold {
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		color: var(--base5);
+		background: transparent;
+		border: 1px solid transparent;
+		border-radius: var(--r-sm);
+		cursor: pointer;
+	}
+	.title-card__fold {
+		margin-left: auto;
+		padding: 0 6px;
+		flex-shrink: 0;
+	}
+	.title-card:focus-visible {
+		outline: 1px solid var(--base5);
+		outline-offset: -1px;
+	}
+	.title-card__unfold {
+		align-self: stretch;
+		text-align: left;
+		margin: 2px var(--s-3) 4px;
+		/* ~⅓ taller than the 1px-padded chip it was. */
+		padding: 4px 8px;
+		border-color: var(--panel-border);
+	}
+	.title-card:hover .title-card__fold,
+	.title-card__unfold:hover {
+		color: var(--fg);
+		border-color: var(--base5);
+	}
+	.title-summary {
+		flex: 1;
+		min-width: 0;
+		margin: 0;
 		font-size: var(--t-xs);
 		font-style: italic;
 		color: var(--fg-muted, var(--base5));
 		line-height: 1.5;
-		flex-shrink: 0;
 		white-space: pre-wrap;
 	}
-	.content { flex: 1; overflow: auto; min-height: 0; }
+	.content { flex: 1; overflow: auto; min-height: 0; position: relative; }
 	/* Paged: the page scrolls inside PaginatedView, so its Prev/Next bar
 	   stays pinned instead of scrolling away with the text. */
 	.content.content--paged {
@@ -3565,6 +4245,14 @@
 		cursor: pointer;
 	}
 	.tools-sheet__row button:disabled { opacity: 0.5; cursor: not-allowed; }
+	.tools-sheet__row .tools-key {
+		margin-left: 6px;
+		font: 600 var(--t-3xs) / 1.2 var(--font-mono);
+		color: var(--base5);
+		border: 1px solid var(--panel-border);
+		border-radius: 3px;
+		padding: 0 4px;
+	}
 	.tools-sheet__row button.active,
 	.tools-sheet__row button.hl-mode-pill--on {
 		background: var(--id-yours);
@@ -3582,5 +4270,9 @@
 		/* 390 px: caption goes, "expand all" → "expand" (see .tree-all--long). */
 		.tree-row__cap { display: none; }
 		.tree-row .tree-all--long .long { display: none; }
+	}
+	.ins-scope {
+		font-size: calc(var(--t-xs) - 2px);
+		opacity: 0.8;
 	}
 </style>

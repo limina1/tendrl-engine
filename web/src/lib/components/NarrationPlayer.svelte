@@ -212,11 +212,16 @@
 		if (!amedia.available()) return;
 		return amedia.onAction((action, position) => {
 			switch (action) {
+				// Act on the element too, not only through the store effect:
+				// a system Pause must silence the audio even if the store
+				// already reads paused (the two drifted apart → "pause keeps
+				// playing").
 				case 'play':
 					nar.player.playing = true;
 					break;
 				case 'pause':
 					nar.player.playing = false;
+					audio?.pause();
 					break;
 				case 'next':
 					void nar.next();
@@ -225,6 +230,7 @@
 					nar.prev();
 					break;
 				case 'stop':
+					audio?.pause();
 					closePlayer();
 					break;
 				case 'seek':

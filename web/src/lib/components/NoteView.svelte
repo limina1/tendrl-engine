@@ -19,7 +19,7 @@
 	import { countThread, flattenThread, type ThreadNode } from '$lib/discussions/thread';
 	import { prefetchAuthors } from '$lib/discussions/authors.svelte';
 	import { identityCanSign } from '$lib/identity/signer';
-	import RichContent from './RichContent.svelte';
+	import EventContent from './EventContent.svelte';
 	import ProfileName from './ProfileName.svelte';
 	import PoolStateBadges from './PoolStateBadges.svelte';
 	import CommentThread from './CommentThread.svelte';
@@ -142,7 +142,7 @@
 	</header>
 
 	<div class="note-body">
-		<RichContent content={event.content} />
+		<EventContent {event} />
 	</div>
 
 	<footer class="note-thread">

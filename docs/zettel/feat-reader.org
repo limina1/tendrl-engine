@@ -59,6 +59,18 @@ never happen in the browser.
   renders the =<mark>= around them, so a =[[wikilink]]= under a highlight
   stays a live link. Refs/tokens are atoms: a highlight starting inside
   one starts after it, one ending inside one extends to its end.
+- The highlights drawer is keyboard-driven (2026-12-01): =SPC t h=
+  (M-x =tendrl-highlights-drawer=) opens it with focus in the list, and
+  the same chord from inside closes it. In the list, ↑↓ / j k move
+  between author rows and entries, Enter is the row's click (an author
+  opens or closes, an entry scrolls to its highlight), → ← / l h open,
+  step into, step out of and close an author, =p= opens the profile,
+  =v= shows or hides the author in the text, and =m= opens the event menu.
+  The drawer's open flag, filters (label, hidden authors, old versions),
+  expanded authors and keyboard cursor are parked with the reading place,
+  so another window and back — or close and reopen — returns to the same
+  row. Single-letter keys step aside while a leader chord is pending
+  (=shellKeys.leaderPending=).
 - The reading place persists (2026-09-15, ngit issue "remember reading
   state of publication / reader view"): mode, section, load depth, the
   refocus breadcrumbs, the toc-drawer and scroll-view expansion sets and
@@ -86,6 +98,18 @@ never happen in the browser.
   [[file:idea-rendering-layers.org][Rendering layers]];
   [[file:decision-mimetype-tag.org][the m-tag decision]].
 
+- Annotations (2026-09-16, [[file:feat-insertions.org][insertions]]): Tools →
+  *load annotations* runs the =#A= pass on demand; loaded notes render as
+  margin cards under their anchor section in both views (front matter /
+  appendix on the index), fold to a row under 768 px, take the =sticky=
+  skin from Appearance → Notes, and carry =promote=. The event menu's
+  *Annotate* (=n=) opens the annotate window anchored to the section or the
+  index — one window, four modes your agent answers with: *notes · kasten ·
+  vocabulary · ask* (a question in your own words); the same window as
+  annotate mode (2026-09-24). *Write a note* (=q=) opens the composer to
+  write one yourself.
+  The Tools sheet (=M=) carries the same door: *annotate §n* opens that
+  window on the current section — M → annotate → the window, every mode.
 - Narration (2026-11-09, =feat/audiobook-blossom=): a publication's
   kind-32176 recordings ride along with the tree — discovered locally
   when the stream finishes, from relays with *fetch from relays* or the
@@ -128,6 +152,25 @@ never happen in the browser.
   follows the view: on a page it lists that page's highlights only
   (=· this page=).
 
+** Highlight placement (2026-11-30, =fix/reader-highlights=)
+- Highlights quoted from rendered text (across nostrdown labels or inline
+  markup) now resolve; the engine places each one (section + old-version
+  flag) and the drawer reads that. Old-version highlights hide by default
+  behind a toggle; the author swatch hides/shows an author; a drawer
+  click in scroll view stays in scroll view
+  ([[file:decision-highlight-placement.org][decision]]).
+
+** AsciiDoc books: footnotes, cross-references, anchors (2026-11-20, =feat/epub-import=)
+- =footnote:[…]= renders as a superscript number per section (named reuse
+  keeps the first number) with a popover; the macro stays in the DOM,
+  hidden, so highlight offsets hold (=RichContent.svelte=, =reader/xref.ts=).
+- =<<id,text>>= is a link: same section scrolls; another section is found
+  through the leaf stream's =anchors= (=epub_import::anchors::adoc_anchors=,
+  filled only for AsciiDoc), loaded if needed, scrolled and flashed.
+- Tables honour =2+|= / =.2+|= spans and =a|= cells; sidebar / example /
+  verse blocks, sup/sub, roles (small caps) are styled.
+- Decision: [[file:decision-epub-import-adoc-anchors.org][EPUB imports as AsciiDoc]].
+
 * Gaps / open edges
 - Nested-publication packed cards, drill-in with breadcrumbs, and parent
   navigation are Phase 3 roadmap (=docs/wm-shell.md=).
@@ -157,4 +200,5 @@ never happen in the browser.
 - [[file:idea-event-badges.org][Event badges]]
 - [[file:decision-buffer-state-homes.org][Where buffer state lives]]
 - [[file:feat-discussions.org][Discussions]]
+- [[file:feat-insertions.org][Insertions]] — annotations in the margin
 - [[file:tool-collatz-fixture.org][Collatz graph fixture]] — test data for the graph panel

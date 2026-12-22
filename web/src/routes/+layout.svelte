@@ -4,6 +4,8 @@
 	import '../app.css';
 	import { untrack } from 'svelte';
 	import { createAppState } from '$lib/state.svelte';
+	// Side effect: fetch the image-host list at app start (media-prefs).
+	import '$lib/media-prefs.svelte';
 	import EventViewModal from '$lib/components/EventViewModal.svelte';
 	import EventsJsonModal from '$lib/components/EventsJsonModal.svelte';
 	import ComparePublishModal from '$lib/components/ComparePublishModal.svelte';
@@ -20,6 +22,9 @@
 	import TextPromptModal from '$lib/components/TextPromptModal.svelte';
 	import FetchActivityModal from '$lib/components/FetchActivityModal.svelte';
 	import HighlightComposerModal from '$lib/components/HighlightComposerModal.svelte';
+	import InsertionComposerModal from '$lib/components/InsertionComposerModal.svelte';
+	import AnnotationRequestModal from '$lib/components/AnnotationRequestModal.svelte';
+	import RelinkModal from '$lib/components/RelinkModal.svelte';
 	import EventComposerModal from '$lib/components/EventComposerModal.svelte';
 	import EditReviewModal from '$lib/components/EditReviewModal.svelte';
 	import MergeRequestsModal from '$lib/components/MergeRequestsModal.svelte';
@@ -30,6 +35,9 @@
 	// fetch-events self-starts the SSE subscription at module scope; we
 	// only need confirmState here to render the modal.
 	import { confirmState } from '$lib/network/fetch-events.svelte';
+	// notifications self-starts its store-stream subscription at module scope;
+	// importing it here is what boots the 🔔 counts.
+	import '$lib/notifications.svelte';
 	import { trigger as triggerTip, setWalkthroughWorld } from '$lib/wm/discovery.svelte';
 	import type { NostrEvent, SearchResult } from '$lib/types';
 	import { getActiveStore } from '$lib/wm/buffer-store.svelte';
@@ -99,6 +107,20 @@
 	function spawnEventReader(eventId: string, label: string | null, kind?: number) {
 		try {
 			const store = getActiveStore();
+			// A highlight or comment opens its own view — the quote with its
+			// annotations and comment thread underneath — not a bare card.
+			if (kind === 9802 || kind === 1111) {
+				store.openBuffer({
+					className: 'work',
+					buffer: {
+						id: `discussion:${eventId}`,
+						kind: 'discussion-view',
+						label: kind === 9802 ? 'highlight' : 'comment',
+						kicker: label ?? eventId.slice(0, 8) + '…'
+					}
+				});
+				return;
+			}
 			// The buffer label names what the reader will show: a 30041 is a
 			// section; a kind-1 note / 1111 comment / anything else opened by
 			// id renders as a NoteView card and wears its kind name instead.
@@ -183,7 +205,10 @@
 	<EventViewModal
 		event={app.eventModalData}
 		insertMode={app.editorInsertMode}
-		onclose={() => (app.eventModalData = null)}
+		onclose={() => {
+			app.eventModalData = null;
+			app.eventModalRoot = null;
+		}}
 		onspawnreader={spawnReader}
 		onspawneventreader={spawnEventReader}
 		oninsert={onInsert}
@@ -227,6 +252,18 @@
 
 {#if app.highlightComposer}
 	<HighlightComposerModal />
+{/if}
+
+{#if app.insertionComposer}
+	<InsertionComposerModal />
+{/if}
+
+{#if app.annotationRequest}
+	<AnnotationRequestModal />
+{/if}
+
+{#if app.relink}
+	<RelinkModal />
 {/if}
 
 {#if app.eventComposer}

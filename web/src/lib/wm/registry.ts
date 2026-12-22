@@ -15,6 +15,9 @@ import PublishProgressBuffer from './renderers/PublishProgressBuffer.svelte';
 import ProfileEditBuffer from './renderers/ProfileEditBuffer.svelte';
 import DiscussionViewBuffer from './renderers/DiscussionViewBuffer.svelte';
 import RepositoryBuffer from './renderers/RepositoryBuffer.svelte';
+import AnnotationsBuffer from './renderers/AnnotationsBuffer.svelte';
+import NotificationsBuffer from './renderers/NotificationsBuffer.svelte';
+import MergeRequestReviewBuffer from './renderers/MergeRequestReviewBuffer.svelte';
 import AudiobookBuffer from './renderers/AudiobookBuffer.svelte';
 import { BUFFER_KIND_META, type BufferKindMeta } from './tours';
 
@@ -52,6 +55,9 @@ const COMPONENTS: Record<string, Component<RendererProps>> = {
 	'profile-edit': ProfileEditBuffer,
 	'discussion-view': DiscussionViewBuffer,
 	repository: RepositoryBuffer,
+	annotations: AnnotationsBuffer,
+	notifications: NotificationsBuffer,
+	review: MergeRequestReviewBuffer,
 	audiobook: AudiobookBuffer,
 	search: SearchBuffer
 };

@@ -41,6 +41,10 @@ class MediaPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun setState(invoke: Invoke) {
     val a = invoke.parseArgs(MediaStateArgs::class.java)
+    if (android.os.SystemClock.uptimeMillis() < MediaBridge.suppressUntil) {
+      invoke.resolve()
+      return
+    }
     askNotificationsOnce()
     MediaBridge.keepAwake = true
     val i = Intent(activity, MediaService::class.java)

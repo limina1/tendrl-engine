@@ -31,6 +31,22 @@ object MediaBridge {
 
   private val main = Handler(Looper.getMainLooper())
 
+  /**
+   * Until this uptime, setState calls are dropped: a sync already in flight
+   * (the player re-sends state every 20 s while playing) must not restart
+   * the service the user just stopped before the page has handled `stop`.
+   */
+  @Volatile var suppressUntil: Long = 0L
+
+  /** The user stopped playback from the system UI: close the page's player, drop the service. */
+  fun userStop(service: android.app.Service) {
+    suppressUntil = android.os.SystemClock.uptimeMillis() + 2_000
+    keepAwake = false
+    dispatch("stop")
+    service.stopSelf()
+    settle()
+  }
+
   /** Transport action from the system → the page (NarrationPlayer listens). */
   fun dispatch(action: String, position: Double? = null) {
     val wv = webView ?: return
