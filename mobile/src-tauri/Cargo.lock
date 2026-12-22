@@ -3505,7 +3505,7 @@ dependencies = [
 [[package]]
 name = "nostrdb"
 version = "0.10.0"
-source = "git+https://github.com/damus-io/nostrdb-rs?rev=652db3c6ed223a83348969dfcc452f82fc96279c#652db3c6ed223a83348969dfcc452f82fc96279c"
+source = "git+https://github.com/damus-io/nostrdb-rs?rev=7838db819e63222a6c2bd087a59c644ad0a33aa1#7838db819e63222a6c2bd087a59c644ad0a33aa1"
 dependencies = [
  "bindgen",
  "cc",
