@@ -473,7 +473,8 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   tags are recomputed from the content; `SectionEdit.tags` (the composer's
   tags panel) replace the base's own tags, never `ENGINE_TAGS`; a tag-only
   edit counts as a change (`EditPlan.tags_added` / `tags_removed`, shown in
-  the review). `publication/article.rs` generates a 30023's `published_at`:
+  the review), as does a title-only one (`title_before`). An own 30040 is
+  editable here for title + tags alone. `publication/article.rs` generates a 30023's `published_at`:
   the declared one, else the earliest known version's `created_at`, else
   now. `image` / `summary` are optional composer fields (`OPTIONAL_TAGS`);
   event tags load through `tagFromEvent`, so commas never split. Status of an

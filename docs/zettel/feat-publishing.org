@@ -33,8 +33,14 @@ land in nostrdb; broadcast to relays is a separate, explicit step.
   the same tags that publish). Both are idempotent (=ensure_client_tag=)
   so the nested re-sign path doesn't double-tag. A caller-supplied
   =client= tag wins over the default.
+- Title- and tag-only republish (2026-12-28): changing just the title or tags
+  of an article, section or own 30040 is a change; the review shows both as
+  before / after (=EditPlan.title_before=, =tags_added=, =tags_removed=). =T=
+  and =N= follow the title and authors.
 
 * Gaps / open edges
+- Merging a kind-818 keeps the owner's own tags, so a contributor's tag-only
+  change (a new summary, say) is dropped.
 - The engine returns per-relay =broadcast_results= but the web still discards
   them — the rejection/relay-status UI (iterated at =/design/publish=) is a
   known wiring gap.

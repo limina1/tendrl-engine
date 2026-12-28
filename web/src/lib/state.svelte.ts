@@ -126,6 +126,9 @@ export type ComposeEdit = {
 	indexCoord?: string;
 	/** Atomic: the edited version's id. */
 	baseId?: string;
+	/** Publication edits: the index as opened, so a title- or tag-only change
+	 *  is seen and republished on its own. */
+	index?: { id: string; title: string; content: string; tags: TagEntry[] };
 	/** Atomic: the `published_at` the edited version declares. */
 	publishedAt?: number;
 	title: string;
@@ -3741,6 +3744,12 @@ function _createAppState() {
 			owner: index.pubkey,
 			own: !!me && index.pubkey === me,
 			indexCoord: coordOf(index),
+			index: {
+				id: index.id,
+				title: tagOf(index, 'title') ?? '',
+				content: index.content,
+				tags: editableTags(index.tags)
+			},
 			title: (opts.focus ? tagOf(opts.focus, 'title') : tagOf(index, 'title')) ?? ''
 		};
 		navigateToCompose();

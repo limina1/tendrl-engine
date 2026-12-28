@@ -71,7 +71,7 @@ pub enum EditRoute {
 #[derive(Debug, Clone, Serialize)]
 pub struct EditPlan {
     pub route: EditRoute,
-    /// The edited event's kind (30041 / 30023 / 30818 / 30817).
+    /// The edited event's kind (30041 / 30023 / 30818 / 30817 / 30040).
     pub kind: u32,
     /// Coordinate + id of the version that was edited.
     pub base_coordinate: String,
@@ -88,6 +88,8 @@ pub struct EditPlan {
     /// Hunks base content → edited content.
     pub hunks: Vec<Vec<DiffHunk>>,
     pub title_changed: bool,
+    /// The edited version's title (empty = it had none).
+    pub title_before: String,
     pub format: String,
     /// The author's own tags the edit adds / removes (a changed value is one
     /// of each). Engine-set tags are never listed.
@@ -177,9 +179,37 @@ fn edited_tags(
     tags
 }
 
-/// Kinds this module edits: the publication section, and the atomic
-/// long-form / wiki kinds.
-pub const EDITABLE_KINDS: [u32; 4] = [30041, 30023, 30818, 30817];
+/// Kinds this module edits: the publication section, the atomic long-form /
+/// wiki kinds, and a publication index's own title and tags (own only — its
+/// `a` list is never touched here).
+pub const EDITABLE_KINDS: [u32; 5] = [30041, 30023, 30818, 30817, 30040];
+
+/// Keep the derived twins in step after an edit: `T` (title slug) follows
+/// `title`, `N` (author slugs) follows `author`. Only on events that carry a
+/// `T`, and only where the old value was the derived one.
+fn refresh_derived_tags(before: &[Vec<String>], tags: &mut Vec<Vec<String>>) {
+    use crate::publication::compose::ComposeState;
+    let title = |ts: &[Vec<String>]| {
+        ts.iter()
+            .find(|t| tag_name(t) == "title")
+            .and_then(|t| t.get(1).cloned())
+            .unwrap_or_default()
+    };
+    let Some(at) = tags.iter().position(|t| tag_name(t) == "T") else {
+        return;
+    };
+    let old_slug = ComposeState::generate_d_tag(&title(before));
+    let new_slug = ComposeState::generate_d_tag(&title(tags));
+    if old_slug != new_slug && tags[at].get(1) == Some(&old_slug) {
+        tags[at][1] = new_slug;
+    }
+    let old_n: Vec<Vec<String>> = before.iter().filter(|t| tag_name(t) == "N").cloned().collect();
+    let new_n = ComposeState::author_n_tags(tags);
+    if old_n != new_n && old_n == ComposeState::author_n_tags(before) {
+        tags.retain(|t| tag_name(t) != "N");
+        tags.extend(new_n);
+    }
+}
 
 /// The copy process for an atomic article (NIP-54 § Forks): every tag
 /// verbatim under the **same `d`** in the editor's name, earlier fork
@@ -238,7 +268,7 @@ pub fn plan(
 ) -> Result<EditPlan, String> {
     let kind = base.get("kind").and_then(Value::as_u64).unwrap_or(0) as u32;
     if !EDITABLE_KINDS.contains(&kind) {
-        return Err(format!("kind {kind} cannot be edited here (30041, 30023, 30818, 30817)"));
+        return Err(format!("kind {kind} cannot be edited here (30041, 30023, 30818, 30817, 30040)"));
     }
     if editor.len() != 64 {
         return Err("editor must be a 64-hex pubkey".into());
@@ -254,8 +284,14 @@ pub fn plan(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // An index has no text of its own: no format, and no fork route.
+    let is_index = kind == 30040;
+    if is_index && owner != editor {
+        return Err("only its author can change a publication's title and tags".into());
+    }
     let own_m = crate::mimetype::from_event(base);
     let format = match edit.format.as_deref() {
+        _ if is_index => "",
         Some(f) => crate::mimetype::canonical(f).ok_or_else(|| format!("unknown format `{f}`"))?,
         None => own_m
             .or_else(|| crate::mimetype::for_kind(kind as u64))
@@ -265,9 +301,10 @@ pub fn plan(
     // `m` is stamped on every 30041; on a kind whose format the spec fixes
     // it is written only when declared (the base had one, or the edit
     // differs from the kind's format).
-    let stamp = kind == 30041
-        || own_m.is_some()
-        || crate::mimetype::for_kind(kind as u64) != Some(format.as_str());
+    let stamp = !is_index
+        && (kind == 30041
+            || own_m.is_some()
+            || crate::mimetype::for_kind(kind as u64) != Some(format.as_str()));
     let stamp_fmt = stamp.then_some(format.as_str());
     let old_content = base.get("content").and_then(Value::as_str).unwrap_or("");
     let old_title = title_of(base);
@@ -276,7 +313,7 @@ pub fn plan(
         .as_deref()
         .map(str::trim)
         .is_some_and(|t| !t.is_empty() && t != old_title);
-    let format_changed = own_m.or_else(|| crate::mimetype::for_kind(kind as u64)) != Some(format.as_str());
+    let format_changed = !is_index && own_m.or_else(|| crate::mimetype::for_kind(kind as u64)) != Some(format.as_str());
     let (tags_added, tags_removed) = tag_changes(&event_tags(base), edit);
     let unchanged = old_content == edit.content
         && !title_changed
@@ -289,6 +326,12 @@ pub fn plan(
         .unwrap_or(now);
     let hunks = line_diff(old_content, &edit.content);
 
+    // A replacement must be newer than what it replaces, even when several
+    // edits of one publication are signed within the same second.
+    let after = |ev: &Value| {
+        let at = ev.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+        now.max(at + 1)
+    };
     let index = index.filter(|ix| {
         kind == 30041
             && ix.get("kind").and_then(Value::as_u64) == Some(30040)
@@ -299,6 +342,7 @@ pub fn plan(
 
     if owner == editor {
         let mut tags = edited_tags(event_tags(base), old_content, edit, stamp_fmt);
+        refresh_derived_tags(&event_tags(base), &mut tags);
         stamp_published_at(kind, &mut tags, first_published);
         return Ok(EditPlan {
             route: EditRoute::Republish,
@@ -308,7 +352,7 @@ pub fn plan(
             owner,
             section: EventTemplate {
                 kind,
-                created_at: now,
+                created_at: after(base),
                 tags,
                 content: edit.content.clone(),
                 pubkey: Some(editor.to_string()),
@@ -317,6 +361,7 @@ pub fn plan(
             index: None,
             hunks,
             title_changed,
+            title_before: old_title.clone(),
             format,
             tags_added,
             tags_removed,
@@ -330,6 +375,7 @@ pub fn plan(
         fork_atomic(base, &base_coord, editor, relay_hint, now)?
     };
     fork.tags = edited_tags(fork.tags, old_content, edit, stamp_fmt);
+    refresh_derived_tags(&event_tags(base), &mut fork.tags);
     stamp_published_at(kind, &mut fork.tags, first_published);
     fork.content = edit.content.clone();
     let fork_d = fork
@@ -366,7 +412,7 @@ pub fn plan(
                 section_coordinate: fork_coord,
                 index: Some(EventTemplate {
                     kind: 30040,
-                    created_at: now,
+                    created_at: after(ix),
                     tags,
                     content: ix
                         .get("content")
@@ -377,6 +423,7 @@ pub fn plan(
                 }),
                 hunks,
                 title_changed,
+                title_before: old_title.clone(),
                 format,
                 tags_added,
                 tags_removed,
@@ -410,6 +457,7 @@ pub fn plan(
         index: derivative,
         hunks,
         title_changed,
+        title_before: old_title.clone(),
         format,
         tags_added,
         tags_removed,
@@ -735,5 +783,28 @@ mod tests {
         assert_eq!(at(&bare, &e), "10", "else the edited version's own time");
         // a missing tag alone is not an edit
         assert!(plan(&bare, None, ALICE, &tag_edit(&[]), "", false, 99).unwrap().unchanged);
+    }
+
+    #[test]
+    fn an_own_index_republishes_its_title_and_tags_alone() {
+        let mut ix = index(ALICE, ALICE);
+        ix["tags"].as_array_mut().unwrap().extend([json!(["T", "book"]), json!(["author", "Ann"]), json!(["N", "ann"])]);
+        let e = SectionEdit {
+            title: Some("New Book".into()),
+            tags: Some(vec![vec!["author".into(), "Bo Li".into()], vec!["summary".into(), "a, b".into()]]),
+            ..Default::default()
+        };
+        let p = plan(&ix, None, ALICE, &e, "", false, 5).unwrap();
+        assert_eq!(p.route, EditRoute::Republish);
+        assert_eq!((p.title_changed, p.title_before.as_str()), (true, "Book"));
+        assert_eq!((p.tags_added.len(), p.tags_removed.len()), (2, 1));
+        assert_eq!(p.section.created_at, 11, "newer than the version it replaces");
+        assert_eq!(tag(&p.section, "a").len(), 3, "the contents list stays");
+        assert_eq!(tag(&p.section, "d")[0][1], "book");
+        assert_eq!(tag(&p.section, "T")[0][1], "new-book");
+        assert_eq!(tag(&p.section, "N"), vec![&vec!["N".to_string(), "bo-li".into()]]);
+        assert!(tag(&p.section, "m").is_empty());
+        assert!(plan(&ix, None, BOB, &e, "", false, 5).is_err());
+        assert!(plan(&ix, None, ALICE, &SectionEdit::default(), "", false, 5).unwrap().unchanged);
     }
 }

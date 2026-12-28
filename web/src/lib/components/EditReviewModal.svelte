@@ -211,7 +211,7 @@
 									>{ROUTE_LABEL[p.route]}</span
 								>
 								<span class="er-title">{r.req.title || p.section_coordinate}</span>
-								<span class="er-dim">kind {p.kind} · {p.format}</span>
+								<span class="er-dim">kind {p.kind}{p.format ? ` · ${p.format}` : ''}</span>
 							</div>
 							{#if p.unchanged}
 								<div class="er-dim">Unchanged — nothing to sign for this one.</div>
@@ -229,7 +229,13 @@
 								</div>
 							{/if}
 							{#if p.title_changed}
-								<div class="er-dim">Title changed → “{r.req.title}”.</div>
+								<div class="er-label">Title</div>
+								<div class="er-diff" role="region" aria-label="Title change">
+									{#if p.title_before}
+										<div class="er-dl er-dl--removed"><span class="er-s">−</span><span>{p.title_before}</span></div>
+									{/if}
+									<div class="er-dl er-dl--added"><span class="er-s">+</span><span>{r.req.title}</span></div>
+								</div>
 							{/if}
 							{#if p.tags_added.length > 0 || p.tags_removed.length > 0}
 								<div class="er-label">Tags</div>

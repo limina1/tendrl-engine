@@ -4702,6 +4702,8 @@ export interface SectionEditPreview {
 	index?: UnsignedEvent | null;
 	hunks: DiffHunkLine[][];
 	title_changed: boolean;
+	/** The edited version's title; empty when it had none. */
+	title_before: string;
 	format: string;
 	/** The author's own tags this edit adds / removes. */
 	tags_added: string[][];

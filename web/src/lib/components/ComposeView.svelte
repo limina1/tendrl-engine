@@ -1075,7 +1075,7 @@
 				}
 			];
 		}
-		const { sections } = handlePlainFullEdit(plainText);
+		const { sections, title, tags } = handlePlainFullEdit(plainText);
 		const placed = sections.filter((s) => s.source_event_id);
 		const added = sections.filter((s) => !s.source_event_id && !s.slot);
 		const reordered =
@@ -1089,7 +1089,22 @@
 			);
 		}
 		const tagKey = (ts: TagEntry[] | undefined) => JSON.stringify((ts ?? []).map(wireTag));
-		return placed
+		// The publication's own title / tags: a new version of its index.
+		const ix = e.index;
+		const indexChanged =
+			!!ix && ((!!title.trim() && title.trim() !== ix.title.trim()) || tagKey(tags) !== tagKey(ix.tags));
+		if (indexChanged && !e.own) {
+			app.pushToast(
+				"Only its author can change the publication's title and tags — those changes are not sent",
+				'info'
+			);
+		}
+		// First, so a fork placed into this index builds on the new version.
+		const indexEdit: api.SectionEditRequest[] =
+			ix && indexChanged && e.own
+				? [{ section: ix.id, content: ix.content, title, tags: tags.map(wireTag) }]
+				: [];
+		const sectionEdits = placed
 			.filter(
 				(s) =>
 					s.content !== s.original_content ||
@@ -1104,6 +1119,7 @@
 				format: s.format ?? composeFormat,
 				tags: s.tags.map(wireTag)
 			}));
+		return [...indexEdit, ...sectionEdits];
 	}
 
 	function publishAll() {
@@ -1111,7 +1127,7 @@
 			const reqs = editRequests();
 			if (reqs) {
 				if (reqs.length === 0) {
-					app.pushToast('Nothing changed yet — edit a section, then sign', 'info');
+					app.pushToast('Nothing changed yet — edit the text, title or tags, then sign', 'info');
 					return;
 				}
 				app.editReview = reqs;
