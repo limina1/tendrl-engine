@@ -506,9 +506,12 @@ fn next_section(original: &Value, derivative: &Value, owner: &str, created_at: i
             }
         }
     }
+    let kind = original.get("kind").and_then(Value::as_u64).unwrap_or(30041) as u32;
+    let first = original.get("created_at").and_then(Value::as_i64).unwrap_or(created_at);
+    crate::publication::article::stamp_published_at(kind, &mut tags, first);
     (
         EventTemplate {
-            kind: original.get("kind").and_then(Value::as_u64).unwrap_or(30041) as u32,
+            kind,
             created_at,
             tags,
             content: derivative.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -945,7 +948,7 @@ mod tests {
         let (iid, ix_ev) = signed(OWNER_SEC, 30040, "", ix_tags, 901);
         ingest(&engine, &ix_ev, &iid).await;
 
-        let edit = SectionEdit { content: "first line\nsecond line, sharper".into(), title: Some("Uno".into()), format: None, tags: None };
+        let edit = SectionEdit { content: "first line\nsecond line, sharper".into(), title: Some("Uno".into()), format: None, tags: None, ..Default::default() };
         let p = plan(&s_ev, Some(&ix_ev), &me, &edit, "", false, 950).unwrap();
         assert_eq!(p.route, EditRoute::ForkAndRequest);
         let (fid, f_ev) = signed(ME_SEC, 30041, &p.section.content, p.section.tags.clone(), 950);

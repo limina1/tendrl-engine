@@ -520,7 +520,11 @@ pub struct VersionDiff {
 
 fn tag_set_diff(from: &[DraftTagEntry], to: &[DraftTagEntry]) -> TagDiff {
     use std::collections::HashSet;
-    let pair = |t: &DraftTagEntry| (t.name.clone(), t.value.clone());
+    // Every value counts: a multi-value tag differs when any of them does.
+    let pair = |t: &DraftTagEntry| {
+        let values: Vec<&str> = std::iter::once(&t.value).chain(&t.extra).map(String::as_str).collect();
+        (t.name.clone(), values.join(", "))
+    };
     let from_set: HashSet<(String, String)> = from.iter().map(pair).collect();
     let to_set: HashSet<(String, String)> = to.iter().map(pair).collect();
     TagDiff {

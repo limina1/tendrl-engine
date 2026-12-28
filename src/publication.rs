@@ -15,6 +15,7 @@ use crate::error::{EngineError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod article;
 pub mod compose;
 pub mod insertion;
 pub mod relink;

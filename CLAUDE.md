@@ -471,7 +471,12 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   kind keeps the `d` with NIP-54 `a`/`e` `fork` markers) plus a kind-818
   merge request (`a` target, `e` base, `e … source`, `p` owner). Reference
   tags are recomputed from the content; `SectionEdit.tags` (the composer's
-  tags panel) replace the base's own tags, never `ENGINE_TAGS`. Status of an
+  tags panel) replace the base's own tags, never `ENGINE_TAGS`; a tag-only
+  edit counts as a change (`EditPlan.tags_added` / `tags_removed`, shown in
+  the review). `publication/article.rs` generates a 30023's `published_at`:
+  the declared one, else the earliest known version's `created_at`, else
+  now. `image` / `summary` are optional composer fields (`OPTIONAL_TAGS`);
+  event tags load through `tagFromEvent`, so commas never split. Status of an
   818 = the owner's newest kind-7 (`+` merged, `−` declined). API:
   `POST /api/v1/section-edit/{preview,publish}`, `GET /api/v1/merge-requests`,
   `…/destinations`, `…/react`, `…/:id/diff`, `…/:id/merge`, `…/:id/decline`

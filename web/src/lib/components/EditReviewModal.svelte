@@ -231,6 +231,18 @@
 							{#if p.title_changed}
 								<div class="er-dim">Title changed → “{r.req.title}”.</div>
 							{/if}
+							{#if p.tags_added.length > 0 || p.tags_removed.length > 0}
+								<div class="er-label">Tags</div>
+								<div class="er-diff" role="region" aria-label="Tag changes">
+									{#each p.tags_removed as t, ti (ti)}
+										<div class="er-dl er-dl--removed"><span class="er-s">−</span><span>{JSON.stringify(t)}</span></div>
+									{/each}
+									{#each p.tags_added as t, ti (ti)}
+										<div class="er-dl er-dl--added"><span class="er-s">+</span><span>{JSON.stringify(t)}</span></div>
+									{/each}
+								</div>
+							{/if}
+							{#if p.hunks.length > 0}
 							<div class="er-diff" role="region" aria-label="Changes">
 								{#each p.hunks as hunk, hi (hi)}
 									{#if hi > 0}<div class="er-gap">⋯</div>{/if}
@@ -243,6 +255,7 @@
 									{/each}
 								{/each}
 							</div>
+							{/if}
 							{#if p.route === 'fork_and_request'}
 								<label class="er-label" for="er-msg-{i}">Message to the author (the 818's content)</label>
 								<input

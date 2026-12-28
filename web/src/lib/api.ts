@@ -4703,6 +4703,9 @@ export interface SectionEditPreview {
 	hunks: DiffHunkLine[][];
 	title_changed: boolean;
 	format: string;
+	/** The author's own tags this edit adds / removes. */
+	tags_added: string[][];
+	tags_removed: string[][];
 	unchanged: boolean;
 	moved_on: boolean;
 	merge_request?: UnsignedEvent;

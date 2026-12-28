@@ -21,6 +21,7 @@
 	import SectionCard from '$lib/components/SectionCard.svelte';
 	import NoteView from '$lib/components/NoteView.svelte';
 	import type { NostrEvent, SearchResult } from '$lib/types';
+	import { tagFromEvent } from '$lib/types';
 	import ProfileName from '$lib/components/ProfileName.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
 	import { getActiveStore, type NavAction } from '../buffer-store.svelte';
@@ -2492,7 +2493,7 @@
 			(pub.index as { data?: { tags?: string[][] } } | null)?.data?.tags ?? [];
 		return rawTags
 			.filter((t) => !skip.has(t[0]))
-			.map((t) => ({ name: t[0], value: t.slice(1).join(', ') }));
+			.map(tagFromEvent);
 	}
 
 	async function ensureAllSectionsLoaded() {

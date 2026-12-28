@@ -5518,6 +5518,57 @@ pub struct DiscussionPublishResponse {
     pub broadcast: BroadcastResponse,
 }
 
+/// When the article at `kind:pubkey:d` was first published, from every
+/// version in the local store (nostrdb keeps them all). `None` for other
+/// kinds and for an article never seen.
+pub(crate) fn first_published(
+    engine: &Engine,
+    kind: u32,
+    pubkey: &str,
+    d: &str,
+) -> Result<Option<i64>, EngineError> {
+    if kind != crate::publication::article::KIND_ARTICLE || pubkey.len() != 64 {
+        return Ok(None);
+    }
+    let versions = crate::query::query_local(
+        engine.ndb(),
+        &[json!({ "kinds": [kind], "authors": [pubkey], "#d": [d], "limit": 500 })],
+    )?;
+    Ok(crate::publication::article::first_published(&versions))
+}
+
+/// Generate an atomic event's `published_at` (NIP-23 only): the original's
+/// when `d` replaces an article already published, else now.
+pub(crate) fn stamp_article_published_at(
+    engine: &Engine,
+    kind: u32,
+    pubkey: &str,
+    title: &str,
+    d_tag: Option<&str>,
+    tags: &mut Vec<crate::publication::compose::TagEntry>,
+) -> Result<(), EngineError> {
+    if kind != crate::publication::article::KIND_ARTICLE {
+        return Ok(());
+    }
+    let d = d_tag
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ComposeState::generate_d_tag(title));
+    let first = first_published(engine, kind, pubkey, &d)?.unwrap_or_else(unix_now_i64);
+    let own: Vec<Vec<String>> = tags
+        .iter()
+        .filter(|t| t.name == "published_at")
+        .map(|t| vec![t.name.clone(), t.value.clone()])
+        .collect();
+    let at = crate::publication::article::published_at_of(&own).unwrap_or(first);
+    tags.retain(|t| t.name != "published_at");
+    tags.push(crate::publication::compose::TagEntry::verbatim(
+        "published_at",
+        vec![at.to_string()],
+    ));
+    Ok(())
+}
+
 pub(crate) fn unix_now_i64() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7329,6 +7380,14 @@ pub async fn publish_handler(
             &mut tags,
             crate::publication::compose::resolve_format(req.format.as_deref(), None)?,
         );
+        stamp_article_published_at(
+            &engine,
+            kind,
+            &active_pubkey,
+            &req.title,
+            req.d_tag.as_deref(),
+            &mut tags,
+        )?;
         let event = crate::publication::build_signed_atomic_event_via_signer(
             kind,
             &req.title,
@@ -7488,6 +7547,14 @@ pub async fn publish_preview_handler(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        stamp_article_published_at(
+            &engine,
+            kind,
+            &pubkey,
+            &req.title,
+            req.d_tag.as_deref(),
+            &mut tags,
+        )?;
         let event = crate::publication::build_atomic_event(
             kind,
             &req.title,

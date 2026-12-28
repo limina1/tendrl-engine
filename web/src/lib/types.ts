@@ -478,6 +478,38 @@ export function tagFromStored(t: { name: string; value: string; extra?: string[]
 		: { name: t.name, value: t.value };
 }
 
+/** An event's tag row → the composer's TagEntry, every value kept as its
+ *  own string: a comma inside a summary is text, never a separator. */
+export function tagFromEvent(t: string[]): TagEntry {
+	return { name: t[0] ?? '', value: t[1] ?? '', values: t.slice(1) };
+}
+
+/** A tag the composer offers as its own labelled field; left empty, the
+ *  event simply doesn't carry it. */
+export interface OptionalTag {
+	name: string;
+	hint: string;
+	multiline?: boolean;
+}
+
+/** The optional tags a kind's spec names (NIP-23 for articles). */
+export const OPTIONAL_TAGS: Record<number, OptionalTag[]> = {
+	30023: [
+		{ name: 'image', hint: 'Picture shown with the title — a URL' },
+		{ name: 'summary', hint: 'What the article is about, in a sentence or two', multiline: true }
+	]
+};
+
+/** Set (or, with an empty value, drop) a single-value tag, leaving every
+ *  other tag where it is. Extra rows of the same name go with it. */
+export function setSingleTag(tags: TagEntry[], name: string, value: string): TagEntry[] {
+	const at = tags.findIndex((t) => t.name === name);
+	const rest = tags.filter((t, i) => t.name !== name || i === at);
+	if (!value.trim()) return rest.filter((t) => t.name !== name);
+	const next: TagEntry = { name, value, values: [value] };
+	return at < 0 ? [...rest, next] : rest.map((t) => (t.name === name ? next : t));
+}
+
 export function wireTag(t: TagEntry): WireTag {
 	return t.values ? { name: t.name, values: t.values } : [t.name, t.value];
 }

@@ -28,6 +28,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::publication::article::stamp_published_at;
 use crate::publication::event_util::{coord_parts, event_coordinate, event_tags};
 use crate::publication::merge_request::{derivative_index, fork_section, line_diff, DiffHunk};
 use crate::signing::EventTemplate;
@@ -45,6 +46,10 @@ pub struct SectionEdit {
     /// replace the base's — engine-set and reference tags (`ENGINE_TAGS`)
     /// stay as the engine manages them. `None` keeps the base's tags.
     pub tags: Option<Vec<Vec<String>>>,
+    /// An article's first publication time, when the caller knows versions
+    /// older than the base; `None` falls back to the base's `created_at`.
+    /// Only read when the base declares no `published_at`.
+    pub first_published: Option<i64>,
 }
 
 /// Tags the engine sets or derives (identity, placement, format, fork
@@ -84,7 +89,11 @@ pub struct EditPlan {
     pub hunks: Vec<Vec<DiffHunk>>,
     pub title_changed: bool,
     pub format: String,
-    /// The edit changes nothing (content, title and format all equal).
+    /// The author's own tags the edit adds / removes (a changed value is one
+    /// of each). Engine-set tags are never listed.
+    pub tags_added: Vec<Vec<String>>,
+    pub tags_removed: Vec<Vec<String>>,
+    /// The edit changes nothing (content, title, format and tags all equal).
     pub unchanged: bool,
 }
 
@@ -94,6 +103,34 @@ fn tag_name(t: &[String]) -> &str {
 
 fn same_tag(a: &[String], b: &[String]) -> bool {
     a.first() == b.first() && a.get(1) == b.get(1)
+}
+
+/// The author's own rows of a tag list: engine tags out, trailing empty
+/// values trimmed (`["-", ""]` = `["-"]`), each row once.
+fn own_tags(tags: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for t in tags {
+        let mut t = t.clone();
+        while t.len() > 1 && t.last().is_some_and(String::is_empty) {
+            t.pop();
+        }
+        if !tag_name(&t).is_empty() && !ENGINE_TAGS.contains(&tag_name(&t)) && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// `(added, removed)` own tags of an edit against the base, order aside.
+fn tag_changes(base: &[Vec<String>], edit: &SectionEdit) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    let Some(new) = edit.tags.as_deref().map(own_tags) else {
+        return Default::default();
+    };
+    let old = own_tags(base);
+    let minus = |a: &[Vec<String>], b: &[Vec<String>]| -> Vec<Vec<String>> {
+        a.iter().filter(|t| !b.contains(t)).cloned().collect()
+    };
+    (minus(&new, &old), minus(&old, &new))
 }
 
 /// Apply the edit to a section's tag list: title, `m`, and the reference
@@ -108,11 +145,7 @@ fn edited_tags(
     tags.retain(|t| tag_name(t) != "client");
     if let Some(own) = &edit.tags {
         tags.retain(|t| ENGINE_TAGS.contains(&tag_name(t)));
-        for t in own {
-            if !t.is_empty() && !ENGINE_TAGS.contains(&tag_name(t)) && !tags.contains(t) {
-                tags.push(t.clone());
-            }
-        }
+        tags.extend(own_tags(own));
     }
     // reference tags the old content produced → out; the new content's → in
     let old_refs = crate::nostrdown::reference_tags(old_content);
@@ -244,7 +277,16 @@ pub fn plan(
         .map(str::trim)
         .is_some_and(|t| !t.is_empty() && t != old_title);
     let format_changed = own_m.or_else(|| crate::mimetype::for_kind(kind as u64)) != Some(format.as_str());
-    let unchanged = old_content == edit.content && !title_changed && !format_changed;
+    let (tags_added, tags_removed) = tag_changes(&event_tags(base), edit);
+    let unchanged = old_content == edit.content
+        && !title_changed
+        && !format_changed
+        && tags_added.is_empty()
+        && tags_removed.is_empty();
+    let first_published = edit
+        .first_published
+        .or_else(|| base.get("created_at").and_then(Value::as_i64))
+        .unwrap_or(now);
     let hunks = line_diff(old_content, &edit.content);
 
     let index = index.filter(|ix| {
@@ -256,7 +298,8 @@ pub fn plan(
     });
 
     if owner == editor {
-        let tags = edited_tags(event_tags(base), old_content, edit, stamp_fmt);
+        let mut tags = edited_tags(event_tags(base), old_content, edit, stamp_fmt);
+        stamp_published_at(kind, &mut tags, first_published);
         return Ok(EditPlan {
             route: EditRoute::Republish,
             kind,
@@ -275,6 +318,8 @@ pub fn plan(
             hunks,
             title_changed,
             format,
+            tags_added,
+            tags_removed,
             unchanged,
         });
     }
@@ -285,6 +330,7 @@ pub fn plan(
         fork_atomic(base, &base_coord, editor, relay_hint, now)?
     };
     fork.tags = edited_tags(fork.tags, old_content, edit, stamp_fmt);
+    stamp_published_at(kind, &mut fork.tags, first_published);
     fork.content = edit.content.clone();
     let fork_d = fork
         .tags
@@ -332,6 +378,8 @@ pub fn plan(
                 hunks,
                 title_changed,
                 format,
+                tags_added,
+                tags_removed,
                 unchanged,
             });
         }
@@ -363,6 +411,8 @@ pub fn plan(
         hunks,
         title_changed,
         format,
+        tags_added,
+        tags_removed,
         unchanged,
     })
 }
@@ -411,6 +461,16 @@ pub fn default_message(plan: &EditPlan) -> String {
         .and_then(|t| t.get(1))
         .cloned()
         .unwrap_or_default();
+    let mut names: Vec<&str> = Vec::new();
+    for t in plan.tags_added.iter().chain(&plan.tags_removed) {
+        if !names.contains(&tag_name(t)) {
+            names.push(tag_name(t));
+        }
+    }
+    if add + del == 0 && !names.is_empty() {
+        let what = if title.is_empty() { "a section".into() } else { format!("“{title}”") };
+        return format!("Edit to {what}: tags {}", names.join(", "));
+    }
     if title.is_empty() {
         format!("Edit to a section: +{add} −{del} lines")
     } else {
@@ -520,6 +580,7 @@ mod tests {
                 title: Some("Uno".into()),
                 format: None,
                 tags: None,
+                ..Default::default()
             },
             "",
             false,
@@ -604,6 +665,7 @@ mod tests {
                 title: None,
                 format: Some("org".into()),
                 tags: Some(vec![vec!["t".into(), "fungi".into()], vec!["d".into(), "nope".into()]]),
+                ..Default::default()
             },
             "",
             false,
@@ -622,5 +684,56 @@ mod tests {
         assert_ne!(tag(&p.section, "d")[0][1], "nope");
         let same = plan(&section(ALICE, "x"), None, ALICE, &edit("x"), "", false, 1).unwrap();
         assert!(same.unchanged);
+    }
+
+    fn article(extra: Value) -> Value {
+        let mut tags = vec![json!(["d", "post"]), json!(["title", "Post"])];
+        tags.extend(extra.as_array().unwrap().iter().cloned());
+        json!({"id": SEC_ID, "kind": 30023, "pubkey": ALICE, "created_at": 10, "content": "body", "tags": tags})
+    }
+
+    fn tag_edit(tags: &[&[&str]]) -> SectionEdit {
+        SectionEdit {
+            content: "body".into(),
+            tags: Some(tags.iter().map(|t| t.iter().map(|v| v.to_string()).collect()).collect()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_tag_only_edit_is_a_change() {
+        let base = article(json!([["summary", "a, b"], ["t", "x"], ["client", "c"]]));
+        let same = plan(&base, None, ALICE, &tag_edit(&[&["t", "x"], &["summary", "a, b"]]), "", false, 99).unwrap();
+        assert!(same.unchanged, "order aside, the same tags");
+        let p = plan(&base, None, ALICE, &tag_edit(&[&["summary", "new, one"], &["t", "x"]]), "", false, 99).unwrap();
+        assert!(!p.unchanged);
+        assert!(p.hunks.is_empty());
+        assert_eq!(p.tags_added, vec![vec!["summary".to_string(), "new, one".into()]]);
+        assert_eq!(p.tags_removed, vec![vec!["summary".to_string(), "a, b".into()]]);
+        assert_eq!(tag(&p.section, "summary"), vec![&vec!["summary".to_string(), "new, one".into()]]);
+        assert_eq!(default_message(&p), "Edit to “Post”: tags summary");
+        let cleared = plan(&base, None, ALICE, &tag_edit(&[&["t", "x"]]), "", false, 99).unwrap();
+        assert!(!cleared.unchanged && tag(&cleared.section, "summary").is_empty());
+    }
+
+    #[test]
+    fn an_article_keeps_its_original_published_at() {
+        let at = |base: &Value, e: &SectionEdit| {
+            let p = plan(base, None, ALICE, e, "", false, 99).unwrap();
+            assert_eq!(p.section.created_at, 99);
+            let t = tag(&p.section, "published_at");
+            assert_eq!(t.len(), 1);
+            t[0][1].clone()
+        };
+        let dated = article(json!([["published_at", "5"]]));
+        let mut e = tag_edit(&[&["t", "x"], &["published_at", "77"]]);
+        e.first_published = Some(3);
+        assert_eq!(at(&dated, &e), "5");
+        let bare = article(json!([]));
+        assert_eq!(at(&bare, &e), "3", "the earliest version known");
+        e.first_published = None;
+        assert_eq!(at(&bare, &e), "10", "else the edited version's own time");
+        // a missing tag alone is not an edit
+        assert!(plan(&bare, None, ALICE, &tag_edit(&[]), "", false, 99).unwrap().unchanged);
     }
 }

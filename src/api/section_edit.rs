@@ -128,7 +128,15 @@ async fn prepare(
 ) -> Result<Prepared, EngineError> {
     let base = load_base(engine, &req.section).await?;
     let index = load_index(engine, req.index.as_deref()).await?;
+    let first_published = match crate::publication::event_util::event_coordinate(&base)
+        .as_deref()
+        .and_then(coord_parts)
+    {
+        Some((k, pk, d)) => super::first_published(engine, k as u32, pk, d)?,
+        None => None,
+    };
     let edit = SectionEdit {
+        first_published,
         content: req.content.clone(),
         title: req.title.clone(),
         format: req.format.clone(),

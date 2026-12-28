@@ -1829,7 +1829,7 @@ async fn prepare_merge(engine: &Arc<Engine>, input: Value) -> Result<Value> {
     let entries = |tags: &[Vec<String>], skip: &[&str]| -> Vec<TagEntry> {
         tags.iter()
             .filter(|t| t.len() > 1 && !skip.contains(&t[0].as_str()))
-            .map(|t| TagEntry { name: t[0].clone(), value: t[1].clone(), extra: Vec::new(), verbatim: false })
+            .map(|t| TagEntry::verbatim(t[0].clone(), t[1..].to_vec()))
             .collect()
     };
     let section_from = |next: &crate::signing::EventTemplate, d_tag: Option<String>| SectionCompose {
@@ -2021,15 +2021,25 @@ fn relays_from_input(input: &Value) -> Option<Vec<String>> {
 }
 
 fn tag_pairs(v: Option<&Value>) -> Vec<crate::publication::compose::TagEntry> {
+    use crate::publication::compose::TagEntry;
     v.and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(|t| {
-                    let t = t.as_array()?;
-                    Some(crate::publication::compose::TagEntry {
-                        name: t.first()?.as_str()?.to_string(),
-                        value: t.get(1)?.as_str()?.to_string(),
-                        ..Default::default()
+                    let row: Vec<String> = t
+                        .as_array()?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect();
+                    let (name, values) = row.split_first()?;
+                    if values.is_empty() {
+                        return None;
+                    }
+                    // Tag rows as given — only the `tags` shorthand expands.
+                    Some(if name == "tags" {
+                        TagEntry { name: name.clone(), value: values.join(","), ..Default::default() }
+                    } else {
+                        TagEntry::verbatim(name.clone(), values.to_vec())
                     })
                 })
                 .collect()
@@ -2098,6 +2108,14 @@ async fn publish_publication(cx: &ToolCx, input: Value) -> Result<Value> {
                 None,
             )?,
         );
+        crate::api::stamp_article_published_at(
+            engine,
+            kind as u32,
+            &pubkey,
+            &title,
+            d_tag.as_deref(),
+            &mut tags,
+        )?;
         let ev = crate::publication::build_signed_atomic_event_via_signer(
             kind as u32,
             &title,

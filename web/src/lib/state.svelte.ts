@@ -112,7 +112,7 @@ export type AgentServicesModalState = {
 };
 import { identityCanSign } from '$lib/identity/signer';
 import { sectionDiverged } from '$lib/compose/state';
-import { tagFromStored, wireTag } from '$lib/types';
+import { tagFromEvent, tagFromStored, wireTag } from '$lib/types';
 
 /** What the composer was opened to edit from an event menu. */
 export type ComposeEdit = {
@@ -126,6 +126,8 @@ export type ComposeEdit = {
 	indexCoord?: string;
 	/** Atomic: the edited version's id. */
 	baseId?: string;
+	/** Atomic: the `published_at` the edited version declares. */
+	publishedAt?: number;
 	title: string;
 };
 
@@ -1059,7 +1061,7 @@ function _createAppState() {
 		return {
 			title: result.title ?? '[Untitled]',
 			content,
-			tags: (result.tags ?? []).map((t) => ({ name: t[0] ?? '', value: t.slice(1).join(', ') })),
+			tags: (result.tags ?? []).map(tagFromEvent),
 			source_event_id: result.event_id,
 			source_addr: result.addr,
 			original_content: content,
@@ -1216,7 +1218,7 @@ function _createAppState() {
 			return {
 				title: input.title ?? '[Untitled]',
 				content,
-				tags: (input.tags ?? []).map((t) => ({ name: t[0] ?? '', value: t.slice(1).join(', ') })),
+				tags: (input.tags ?? []).map(tagFromEvent),
 				source_event_id,
 				source_addr,
 				original_content: content,
@@ -1228,7 +1230,7 @@ function _createAppState() {
 		return {
 			title: titleTag?.[1] ?? '[Untitled]',
 			content,
-			tags: (input.tags ?? []).map((t) => ({ name: t[0] ?? '', value: t.slice(1).join(', ') })),
+			tags: (input.tags ?? []).map(tagFromEvent),
 			source_event_id,
 			source_addr,
 			original_content: content,
@@ -1418,7 +1420,7 @@ function _createAppState() {
 				{
 					title,
 					content: ev.content,
-					tags: (ev.tags ?? []).map((t) => ({ name: t[0] ?? '', value: t.slice(1).join(', ') })),
+					tags: (ev.tags ?? []).map(tagFromEvent),
 					source_event_id: ev.id,
 					source_addr: { kind: ev.kind, pubkey: ev.pubkey, d_tag: addr.d_tag },
 					original_content: ev.content,
@@ -1457,7 +1459,7 @@ function _createAppState() {
 				{
 					title,
 					content: ev.content,
-					tags: (ev.tags ?? []).map((t) => ({ name: t[0] ?? '', value: t.slice(1).join(', ') })),
+					tags: (ev.tags ?? []).map(tagFromEvent),
 					source_event_id: ev.id,
 					source_addr: null,
 					original_content: ev.content,
@@ -3665,11 +3667,7 @@ function _createAppState() {
 	function editableTags(tags: string[][]): TagEntry[] {
 		return tags
 			.filter((t) => t.length > 0 && !STRUCTURAL_TAGS.has(t[0]))
-			.map((t) =>
-				t.length > 2
-					? { name: t[0], value: t[1] ?? '', values: t.slice(1) }
-					: { name: t[0], value: t[1] ?? '' }
-			);
+			.map(tagFromEvent);
 	}
 	const tagOf = (ev: { tags: string[][] }, name: string) =>
 		ev.tags.find((t) => t[0] === name)?.[1];
@@ -3768,6 +3766,7 @@ function _createAppState() {
 			owner: ev.pubkey,
 			own: !!me && ev.pubkey === me,
 			baseId: ev.id,
+			publishedAt: Number(tagOf(ev, 'published_at')) || undefined,
 			title
 		};
 		navigateToCompose();

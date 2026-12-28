@@ -3,12 +3,13 @@
 	// emitted as `[name, values…]`. Tags the engine sets itself (d, title, m,
 	// a, …) are listed read-only under the editable rows so the author sees
 	// the whole tag set the event will carry.
-	import type { TagEntry } from '$lib/types';
+	import { setSingleTag, type OptionalTag, type TagEntry } from '$lib/types';
 
 	let {
 		tags,
 		onupdate,
 		auto = [],
+		optional = [],
 		disabled = false,
 		empty = 'No tags yet.'
 	}: {
@@ -16,11 +17,27 @@
 		onupdate: (tags: TagEntry[]) => void;
 		/** Engine-set tags, shown read-only (`d · title · m text/markdown`). */
 		auto?: string[];
+		/** Tags the kind's spec names, each its own field; empty = not sent. */
+		optional?: OptionalTag[];
 		disabled?: boolean;
 		empty?: string;
 	} = $props();
 
 	const valuesOf = (t: TagEntry) => t.values ?? [t.value];
+
+	// A tag with a field of its own is edited there, not in the rows.
+	const rows = $derived(
+		tags
+			.map((tag, i) => ({ tag, i }))
+			.filter(({ tag }) => !optional.some((o) => o.name === tag.name))
+	);
+	const uid = $props.id();
+	/** One string, whatever the event held: a summary an earlier version
+	 *  split on its commas reads whole again. */
+	const singleValue = (name: string) => {
+		const t = tags.find((x) => x.name === name);
+		return t ? valuesOf(t).join(', ') : '';
+	};
 
 	function commit(i: number, name: string, values: string[]) {
 		const next = tags.slice();
@@ -49,7 +66,30 @@
 </script>
 
 <div class="tags-panel">
-	{#each tags as tag, i (i)}
+	{#each optional as o (o.name)}
+		<div class="tp-field">
+			<label for="{uid}-{o.name}">{o.name} <span class="tp-opt">optional</span></label>
+			{#if o.multiline}
+				<textarea
+					id="{uid}-{o.name}"
+					rows="3"
+					placeholder={o.hint}
+					value={singleValue(o.name)}
+					{disabled}
+					oninput={(e) => onupdate(setSingleTag(tags, o.name, e.currentTarget.value))}
+				></textarea>
+			{:else}
+				<input
+					id="{uid}-{o.name}"
+					placeholder={o.hint}
+					value={singleValue(o.name)}
+					{disabled}
+					oninput={(e) => onupdate(setSingleTag(tags, o.name, e.currentTarget.value))}
+				/>
+			{/if}
+		</div>
+	{/each}
+	{#each rows as { tag, i } (i)}
 		<div class="tp-row">
 			<input
 				class="tp-name"
@@ -82,7 +122,7 @@
 			>
 		</div>
 	{:else}
-		<div class="tp-empty">{empty}</div>
+		{#if optional.length === 0}<div class="tp-empty">{empty}</div>{/if}
 	{/each}
 	<div class="tp-foot">
 		<button class="tp-add" {disabled} onclick={addTag}>+ Tag</button>
@@ -109,7 +149,25 @@
 		padding: 4px 0;
 		border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
 	}
-	input {
+	.tp-field {
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+		padding: 4px 0;
+	}
+	.tp-field label {
+		font-family: var(--font-mono);
+		font-size: var(--t-xs);
+		color: var(--yellow, var(--fg));
+	}
+	.tp-opt {
+		color: var(--fg-muted);
+	}
+	textarea {
+		resize: vertical;
+	}
+	input,
+	textarea {
 		font-family: var(--font-mono);
 		font-size: var(--t-xs);
 		color: var(--fg);

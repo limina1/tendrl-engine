@@ -4,7 +4,7 @@
 	import { shell } from '$lib/wm/shell.svelte';
 	import { CANONICAL_MIMETYPES, FORMAT_LABEL } from '$lib/layers/registry';
 	import type { ComposeState, ContextItem, TagEntry, SyncMode } from '$lib/types';
-	import { wireTag } from '$lib/types';
+	import { OPTIONAL_TAGS, wireTag } from '$lib/types';
 	import type { DraftSummary } from '$lib/api';
 	import { resolveNostrdown, search } from '$lib/api';
 	import type * as api from '$lib/api';
@@ -1023,9 +1023,18 @@
 	/** Tags panel tab: the publication's (or the event's) tags, or the
 	 *  cursor's section. */
 	let railTab = $state<'doc' | 'section'>('doc');
+	/** NIP-23's `published_at` is the engine's: now on a first publish, the
+	 *  original's ever after. */
+	const publishedAtLabel = $derived(
+		app.composeEdit?.publishedAt
+			? `published_at ${new Date(app.composeEdit.publishedAt * 1000).toLocaleDateString()} (original)`
+			: app.composeEdit
+				? 'published_at (first version)'
+				: 'published_at (first publish)'
+	);
 	const autoDocTags = $derived(
 		isAtomic
-			? ['d', 'title', `m ${composeFormat}`]
+			? ['d', 'title', `m ${composeFormat}`, ...(composeKind === 30023 ? [publishedAtLabel] : [])]
 			: isNotes
 				? []
 				: ['d', 'title', 'a × ' + detectedSections.length, 'auto-update']
@@ -1402,7 +1411,12 @@
 					onupdate={(t) => updateSectionTags(cursorSection, t)}
 				/>
 			{:else}
-				<TagsPanel tags={compose.tags} auto={autoDocTags} onupdate={updateTags} />
+				<TagsPanel
+					tags={compose.tags}
+					auto={autoDocTags}
+					optional={OPTIONAL_TAGS[composeKind] ?? []}
+					onupdate={updateTags}
+				/>
 			{/if}
 		</div>
 	{/snippet}

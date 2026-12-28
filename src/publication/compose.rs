@@ -54,6 +54,12 @@ impl AutoUpdateMode {
     }
 }
 
+/// Tags whose value is prose or a single URL / number: a comma in one is part
+/// of the value, never a separator between values.
+const SINGLE_VALUE_TAGS: &[&str] = &[
+    "title", "summary", "description", "subject", "alt", "image", "published_at",
+];
+
 /// A tag entry for compose mode
 #[derive(Debug, Clone, Default)]
 pub struct TagEntry {
@@ -734,12 +740,25 @@ impl ComposeState {
     /// - `[tags] [val1, val2]` → `["t", "val1"]`, `["t", "val2"]` (expands to multiple t tags)
     /// - `[name] [val1, val2, val3]` → `["name", "val1", "val2", "val3"]` (multi-value single tag)
     /// - `[name] [value]` → `["name", "value"]` (simple tag)
+    ///
+    /// `SINGLE_VALUE_TAGS` are never split on commas, and `summary` is always
+    /// one string: values an earlier split left behind are joined back. A tag
+    /// with no name is dropped; one with no value is the bare `["name"]`.
     pub fn tags_to_nostr_format(tags: &[TagEntry]) -> Vec<Vec<String>> {
         let mut result = Vec::new();
         for tag in tags {
+            if tag.name.trim().is_empty() {
+                continue;
+            }
             if tag.verbatim {
-                let mut row = vec![tag.name.clone(), tag.value.clone()];
-                row.extend(tag.extra.iter().cloned());
+                let mut row = vec![tag.name.clone()];
+                if !tag.value.is_empty() || !tag.extra.is_empty() {
+                    row.push(tag.value.clone());
+                    row.extend(tag.extra.iter().cloned());
+                }
+                if tag.name == "summary" && row.len() > 2 {
+                    row = vec![tag.name.clone(), row[1..].join(", ")];
+                }
                 result.push(row);
             } else if tag.name == "tags" {
                 // Special case: "tags" expands comma-separated values into individual "t" tags
@@ -749,7 +768,7 @@ impl ComposeState {
                         result.push(vec!["t".to_string(), t.to_string()]);
                     }
                 }
-            } else if tag.value.contains(',') {
+            } else if tag.value.contains(',') && !SINGLE_VALUE_TAGS.contains(&tag.name.as_str()) {
                 // Multi-value tag: [name] [val1, val2, val3] → ["name", "val1", "val2", "val3"]
                 let mut tag_vec = vec![tag.name.clone()];
                 for v in tag.value.split(',') {
@@ -1223,6 +1242,25 @@ mod tests {
                 row(&["summary", "one, two"]),
                 row(&["r", "wss://x", "read"]),
                 row(&["l", "p", "q"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn prose_tags_stay_one_string() {
+        let wire: Vec<WireTag> = serde_json::from_str(
+            r#"[["summary","one, two, three"],["image","https://x/a,b.png"],{"name":"summary","values":["one","two"]},{"name":"-","values":[]},{"name":"","values":["x"]}]"#,
+        )
+        .unwrap();
+        let tags: Vec<TagEntry> = wire.iter().map(TagEntry::from).collect();
+        let row = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            ComposeState::tags_to_nostr_format(&tags),
+            vec![
+                row(&["summary", "one, two, three"]),
+                row(&["image", "https://x/a,b.png"]),
+                row(&["summary", "one, two"]),
+                row(&["-"]),
             ]
         );
     }
