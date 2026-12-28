@@ -1,3 +1,9 @@
+## v0.27.0 — 2026-12-28
+
+- feat(edit): show title changes, republish a publication's title and tags alone
+- feat(articles): optional image/summary, generated published_at, tag-only republish
+- fix(scripts): build-portable uses its cached Rust toolchain
+
 ## v0.26.1 — 2026-12-21
 
 - chore(deps): refresh cargo + pnpm, vite-plugin-svelte 5, sync mobile nostrdb pin
