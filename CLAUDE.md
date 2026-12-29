@@ -335,7 +335,8 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   publication, 30023 article, 30818 wiki on; 30041 standalone section and
   30817 spec off; `has_sections` marks an index; each with a one-line
   `description`) + `FeedPrefs` in `<data_dir>/feed.json` (per-kind on/off —
-  any subset, none = an empty feed — and `require_profile`). A 30041 is
+  any subset, none = an empty feed — and `require_profile`, on by default;
+  the user, assistant and configured authors are always listed). A 30041 is
   listed only when no local index contains it (`containing_publications`). `PublicationEngine::list_feed` lists roots of the
   enabled kinds (one relay filter per kind so a loud kind can't take a
   sync's whole window; a document a 30040 lists is a chapter, not a root)

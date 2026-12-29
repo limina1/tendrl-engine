@@ -1363,12 +1363,21 @@ pub async fn list_publications_handler(
     // ingest announcement (kinds [0]) re-reads the feed when they land.
     // A user-approved sync carries its relay okay to the pull (Confirm
     // mode); a local read pulls only in Auto (the backfill's own rule).
-    let due = crate::feed_kinds::FEED_PROFILE_COOLDOWN.take_due(listing.unprofiled.clone());
+    // Authors are marked as asked only when the pull will run: a local read
+    // in Confirm mode must not use up the cooldown the approved sync needs.
+    let approved = matches!(policy, FetchPolicy::FetchAlways);
+    let pulls = !engine.is_local() && (approved || engine.is_auto());
+    let due = if pulls {
+        crate::feed_kinds::FEED_PROFILE_COOLDOWN.take_due(listing.unprofiled.clone())
+    } else {
+        Vec::new()
+    };
     if !due.is_empty() {
         let eng = engine.clone();
-        let approved = matches!(policy, FetchPolicy::FetchAlways);
         tokio::spawn(async move {
-            eng.backfill_missing_profiles(due, approved).await;
+            for batch in due.chunks(crate::engine::PROFILE_BACKFILL_CAP) {
+                eng.backfill_missing_profiles(batch.to_vec(), approved).await;
+            }
         });
     }
 

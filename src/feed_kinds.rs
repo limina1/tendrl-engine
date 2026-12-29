@@ -10,8 +10,9 @@
 //!
 //! **Presence check** (`require_profile`): a kind-0 profile is a cheap
 //! signal of a regular presence — an author with none is far likelier to be
-//! spam. When on, the feed lists only authors whose kind 0 is in the local
-//! store. Either way the listing asks the engine to pull the missing kind 0s
+//! spam. **On by default**: the feed lists only authors whose kind 0 is in
+//! the local store — the user's own identities and configured authors are
+//! always listed. Either way the listing asks the engine to pull the missing kind 0s
 //! of the authors it saw ([`ProfileCooldown`] keeps that from re-asking the
 //! relays for the same profile-less key on every refresh); when they land,
 //! the ingest announcement (kinds `[0]`) re-reads the feed and the newly
@@ -91,13 +92,32 @@ pub fn feed_kind(kind: u16) -> Option<&'static FeedKind> {
 }
 
 /// The user's feed choices. Missing kinds take the registry default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedPrefs {
     #[serde(default)]
     pub kinds: BTreeMap<u16, bool>,
     /// List only authors with a kind-0 profile in the local store.
-    #[serde(default)]
+    #[serde(default = "default_require_profile")]
     pub require_profile: bool,
+    /// Which defaults this file was written under ([`PREFS_REV`]).
+    #[serde(default)]
+    pub rev: u32,
+}
+
+/// Revision 1 turned `require_profile` on. Every earlier file carries an
+/// explicit `false` (each save wrote the whole struct), so the value can't
+/// tell a choice from the old default: it is turned on once, and an "off"
+/// saved from then on sticks.
+const PREFS_REV: u32 = 1;
+
+fn default_require_profile() -> bool {
+    true
+}
+
+impl Default for FeedPrefs {
+    fn default() -> Self {
+        Self { kinds: BTreeMap::new(), require_profile: default_require_profile(), rev: PREFS_REV }
+    }
 }
 
 /// A registry entry with the user's choice applied (the wire shape).
@@ -121,13 +141,18 @@ impl FeedPrefs {
 
     /// `<data_dir>/feed.json`; missing → defaults, corrupt → reported + defaults.
     pub fn load(data_dir: &Path) -> Self {
-        match std::fs::read_to_string(Self::path(data_dir)) {
+        let mut prefs: Self = match std::fs::read_to_string(Self::path(data_dir)) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
                 tracing::warn!("feed.json: {e}; using the defaults");
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        if prefs.rev < PREFS_REV {
+            prefs.require_profile = true;
+            prefs.rev = PREFS_REV;
         }
+        prefs
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
@@ -255,15 +280,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut p = FeedPrefs::load(dir.path());
         assert_eq!(p, FeedPrefs::default());
-        p.require_profile = true;
+        assert!(p.require_profile, "on by default");
+        p.require_profile = false;
         p.set_kind(30818, false).unwrap();
         p.save(dir.path()).unwrap();
         assert_eq!(FeedPrefs::load(dir.path()), p);
         let v = p.view();
-        assert!(v.require_profile);
+        assert!(!v.require_profile, "an off saved now sticks");
         assert!(!v.kinds.iter().find(|k| k.kind.kind == 30818).unwrap().on);
         std::fs::write(FeedPrefs::path(dir.path()), "{ nope").unwrap();
         assert_eq!(FeedPrefs::load(dir.path()), FeedPrefs::default());
+    }
+
+    #[test]
+    fn an_older_file_turns_the_profile_check_on_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(FeedPrefs::path(dir.path()), r#"{"kinds":{"30818":false},"require_profile":false}"#).unwrap();
+        let mut p = FeedPrefs::load(dir.path());
+        assert!(p.require_profile);
+        assert_eq!(p.enabled_kinds(), vec![30040, 30023], "the kind choices are kept");
+        p.require_profile = false;
+        p.save(dir.path()).unwrap();
+        assert!(!FeedPrefs::load(dir.path()).require_profile);
     }
 
     #[test]

@@ -28,6 +28,11 @@ seen on relays.
   the user switched mid-flight (the first composite load races the first
   pick otherwise). Picker labels carry no counts: the engine tallies every
   index a relay holds, nested/empty included, while the feed lists roots.
+- *Has profile*, on by default since v0.28.1: the feed lists only authors
+  with a kind 0 in the local store. The user, the assistant and configured
+  authors always show, as does everything on the =local= timeline. Missing
+  profiles are pulled in Auto, or with an approved Sync in Confirm. An older
+  =feed.json= is switched on once (=rev=); an "off" saved after that sticks.
 - *Bookshelf* mode — the user's saved books (kind 30045, the reference
   Bookshelf app's format, named shelves included): shelf =<select>= with
   =+ new shelf…=, Sync (Confirm-gated fetch + missing-index backfill),

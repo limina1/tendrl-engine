@@ -2257,7 +2257,9 @@ impl<'a> PublicationEngine<'a> {
     /// The feed: root documents of every kind in `opts.kinds` (the feed
     /// kind registry, `crate::feed_kinds`) — 30040 indexes no other index
     /// lists, plus single documents (articles, wiki pages…) no index lists.
-    /// With `require_profile`, authors with no local kind 0 are left out;
+    /// With `require_profile`, authors with no local kind 0 are left out —
+    /// never the user, the assistant or a configured author, and never on
+    /// the `local` timeline (what was signed here);
     /// either way `unprofiled` names the authors seen without one, for the
     /// caller to pull.
     pub async fn list_feed(
@@ -2459,7 +2461,8 @@ impl<'a> PublicationEngine<'a> {
             authors.dedup();
             crate::query::profiles_missing(self.engine.ndb(), &authors).into_iter().collect()
         };
-        let require_profile = opts.require_profile;
+        let require_profile = opts.require_profile && !matches!(timeline, RelayTimeline::Local);
+        let always_listed: std::collections::HashSet<String> = authors.iter().cloned().collect();
         // Standalone sections only: a 30041 that any local index lists is a
         // chapter, even when that index is outside this window.
         let contained_of = |ev: Vec<serde_json::Value>| async move {
@@ -2485,9 +2488,10 @@ impl<'a> PublicationEngine<'a> {
         };
         let run_filter = |ev: Vec<serde_json::Value>,
                           ig: crate::engine::IgnoreList,
-                          skip: std::collections::HashSet<String>,
+                          mut skip: std::collections::HashSet<String>,
                           contained: std::collections::HashSet<String>| {
             let timeline = timeline.clone();
+            skip.retain(|pk| !always_listed.contains(pk));
             async move {
                 tokio::task::spawn_blocking(move || {
                     let skip = if require_profile { skip } else { Default::default() };

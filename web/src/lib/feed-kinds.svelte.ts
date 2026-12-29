@@ -5,7 +5,7 @@
 import { browser } from '$app/environment';
 import * as api from '$lib/api';
 
-let view = $state<api.FeedKindsView>({ kinds: [], require_profile: false });
+let view = $state<api.FeedKindsView>({ kinds: [], require_profile: true });
 let loaded = $state(false);
 let inflight: Promise<void> | null = null;
 

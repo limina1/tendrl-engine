@@ -617,7 +617,7 @@
 			<label class="kind-row kind-row--profile">
 				<input type="checkbox" checked={feedKinds.view.require_profile} disabled={kindBusy} onchange={toggleRequireProfile} />
 				<span class="kind-name">has profile</span>
-				<span class="kind-desc">only authors with a kind-0 profile — profile-less keys are far likelier spam; missing profiles are pulled automatically (Auto mode, or with a Sync you approve)</span>
+				<span class="kind-desc">only authors with a kind-0 profile (your own work always shows) — profile-less keys are far likelier spam; missing profiles are pulled automatically (Auto mode, or with a Sync you approve)</span>
 			</label>
 		</div>
 	{/if}
@@ -751,6 +751,10 @@
 				<button onclick={app.handleFeedSync} disabled={app.feedSyncing}>
 					{app.feedSyncing ? 'Syncing…' : app.feedTimeline ? `Fetch from ${timelineLabel}` : 'Fetch from relays'}
 				</button>
+				{#if feedKinds.view.require_profile}
+					<p class="hint">Authors without a profile are hidden.</p>
+					<button onclick={toggleRequireProfile} disabled={kindBusy}>show them too</button>
+				{/if}
 			{/if}
 		</div>
 	{/if}

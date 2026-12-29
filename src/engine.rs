@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 /// Upper bound on authors fetched in one profile backfill — keeps a
 /// large result set from issuing an unwieldy REQ to relays.
-const PROFILE_BACKFILL_CAP: usize = 200;
+pub(crate) const PROFILE_BACKFILL_CAP: usize = 200;
 
 /// nostrdb fetch limit for a query that must be post-filtered in memory
 /// (multi-char tag / `has:` / `count:` / keyword). Such constraints are
@@ -4261,6 +4261,26 @@ mod tests {
                     && t.get(1).map(|s| s.as_str()) == Some("python")
             })
         }));
+    }
+
+    #[tokio::test]
+    async fn feed_profile_check_never_hides_a_configured_author() {
+        use crate::publication::{FeedListOptions, PublicationEngine};
+        let event = build_test_event(30023, "body", vec![vec!["d", "a"], vec!["title", "A"]], 1700000001);
+        let pubkey = serde_json::from_str::<serde_json::Value>(&event).unwrap()["pubkey"].as_str().unwrap().to_string();
+        let opts = FeedListOptions { kinds: vec![30023], require_profile: true };
+        for (authors, relay, listed) in [(vec![], None, 0), (vec![pubkey.clone()], None, 1), (vec![], Some("local"), 1)] {
+            let dir = tempdir().unwrap();
+            let config = RelayConfig { authors: authors.clone(), ..RelayConfig::default() };
+            let engine = Engine::with_relay_config(dir.path(), &config).unwrap();
+            ingest_and_wait(&engine, &[event.clone()]).await;
+            let feed = PublicationEngine::new(&engine)
+                .list_feed(FetchPolicy::LocalOnly, 10, None, true, relay, &opts)
+                .await
+                .unwrap();
+            assert_eq!(feed.roots.len(), listed, "authors {authors:?}, timeline {relay:?}");
+            assert_eq!(feed.unprofiled, vec![pubkey.clone()], "still named, so its profile is pulled");
+        }
     }
 
     #[tokio::test]
