@@ -1,3 +1,7 @@
+## v0.28.0 — 2026-12-29
+
+- feat(compose): per-kind default tags; d and published_at locked until changed
+
 ## v0.27.0 — 2026-12-28
 
 - feat(edit): show title changes, republish a publication's title and tags alone
