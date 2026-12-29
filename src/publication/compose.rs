@@ -692,6 +692,14 @@ impl ComposeState {
         result.trim_end_matches('-').to_string()
     }
 
+    /// An own `d` row in the publication's tags is its identifier, not a
+    /// custom tag: move it to `d_tag`.
+    pub fn absorb_identifier(&mut self) {
+        if let Some(d) = crate::publication::article::take_identifier(&mut self.tags) {
+            self.d_tag = Some(d);
+        }
+    }
+
     /// Get the publication d-tag, minting one on first call.
     ///
     /// The d-tag is an opaque nanoid (21-char URL-safe) so the publication's
@@ -1196,6 +1204,13 @@ impl ComposeBlockState {
     /// Check if ready to publish (has title + at least one block)
     pub fn is_ready_to_publish(&self) -> bool {
         !self.title.is_empty() && !self.blocks.is_empty()
+    }
+
+    /// See [`ComposeState::absorb_identifier`].
+    pub fn absorb_identifier(&mut self) {
+        if let Some(d) = crate::publication::article::take_identifier(&mut self.tags) {
+            self.d_tag = Some(d);
+        }
     }
 
     /// Get the publication d-tag, minting an opaque nanoid on first call —

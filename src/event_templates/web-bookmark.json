@@ -11,7 +11,7 @@
   "tags": [
     { "name": "d", "label": "url", "required": true, "transform": "strip-url-scheme", "hint": "The page URL; the scheme, query and fragment are stripped engine-side" },
     { "name": "title" },
-    { "name": "published_at", "label": "published at", "type": "integer", "hint": "Unix seconds the page was first published" },
+    { "name": "published_at", "label": "published at", "type": "integer", "generated": true, "hint": "Unix seconds this bookmark was first published" },
     { "name": "t", "label": "tags", "multi": true }
   ]
 }

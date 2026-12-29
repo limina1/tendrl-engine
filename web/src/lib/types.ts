@@ -490,15 +490,71 @@ export interface OptionalTag {
 	name: string;
 	hint: string;
 	multiline?: boolean;
+	/** Several one-value tags of this name, edited as a comma list. */
+	multi?: boolean;
+	/** Suggested values (any other may be typed). */
+	options?: string[];
+	/** Rarely filled: folded under "more fields" while empty. */
+	more?: boolean;
 }
 
-/** The optional tags a kind's spec names (NIP-23 for articles). */
+const SUMMARY: OptionalTag = { name: 'summary', hint: 'What it is about, in a sentence or two', multiline: true };
+const IMAGE: OptionalTag = { name: 'image', hint: 'Picture shown with the title — a URL' };
+const TOPICS: OptionalTag = { name: 't', hint: 'Topics, comma-separated', multi: true };
+
+/** The optional tags each kind is given: what its spec names (NIP-23
+ *  articles, NIP-54 wiki, NKBIP-01 publications), plus topics. */
 export const OPTIONAL_TAGS: Record<number, OptionalTag[]> = {
-	30023: [
-		{ name: 'image', hint: 'Picture shown with the title — a URL' },
-		{ name: 'summary', hint: 'What the article is about, in a sentence or two', multiline: true }
+	30023: [IMAGE, SUMMARY, TOPICS],
+	30818: [SUMMARY, TOPICS],
+	30817: [SUMMARY, { name: 'k', hint: 'Event kinds it defines, comma-separated', multi: true }, TOPICS],
+	30040: [
+		{ name: 'author', hint: 'Who wrote the work, when not you' },
+		SUMMARY,
+		IMAGE,
+		TOPICS,
+		{
+			name: 'type',
+			hint: 'book when empty',
+			options: ['book', 'illustrated', 'magazine', 'documentation', 'academic', 'blog'],
+			more: true
+		},
+		{ name: 'published_on', hint: 'When the work first appeared, e.g. 2003-05-13', more: true },
+		{ name: 'published_by', hint: 'Publisher', more: true },
+		{ name: 'version', hint: 'Edition, e.g. 3rd edition', more: true },
+		{ name: 'source', hint: 'Where the original text is — a URL', more: true },
+		{ name: 'i', hint: 'Identifier, e.g. isbn:9780765382030', more: true }
 	]
 };
+
+const valuesOf = (t: TagEntry) => t.values ?? [t.value];
+
+/** Whether a field can show every tag of its name without losing any part
+ *  of one. When it can't (two authors, a topic with a comma), those tags
+ *  stay ordinary rows. */
+export function fieldFits(tags: TagEntry[], o: OptionalTag): boolean {
+	if (o.name === 'summary') return true; // one string, always: a split one is rejoined
+	const own = tags.filter((t) => t.name === o.name);
+	if (o.multi) return own.every((t) => valuesOf(t).length <= 1 && !t.value.includes(','));
+	return own.length === 0 || (own.length === 1 && valuesOf(own[0]).length <= 1);
+}
+
+/** Replace every tag of `name` with one per comma-separated value, where
+ *  the first of them stood. */
+export function setMultiTag(tags: TagEntry[], name: string, list: string): TagEntry[] {
+	const values = [...new Set(list.split(',').map((v) => v.trim()).filter(Boolean))];
+	const next = values.map((value) => ({ name, value, values: [value] }));
+	const at = tags.findIndex((t) => t.name === name);
+	const rest = tags.filter((t) => t.name !== name);
+	const before = at < 0 ? rest.length : tags.slice(0, at).length;
+	return [...rest.slice(0, before), ...next, ...rest.slice(before)];
+}
+
+/** Override a tag the engine generates. Unlike `setSingleTag` an empty value
+ *  keeps the entry — the field is still open; the engine reads it as unset. */
+export function overrideTag(tags: TagEntry[], name: string, value: string): TagEntry[] {
+	return [...tags.filter((t) => t.name !== name), { name, value, values: [value] }];
+}
 
 /** Set (or, with an empty value, drop) a single-value tag, leaving every
  *  other tag where it is. Extra rows of the same name go with it. */

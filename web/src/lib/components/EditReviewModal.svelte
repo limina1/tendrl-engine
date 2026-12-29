@@ -93,6 +93,7 @@
 
 	const ROUTE_LABEL: Record<api.EditRoute, string> = {
 		republish: 'Republish · same d',
+		new_address: 'New address · the published one stays',
 		fork_into_index: 'Fork into your publication',
 		fork_and_request: 'Fork + merge request'
 	};
@@ -224,8 +225,10 @@
 							{/if}
 							{#if p.overwrites}
 								<div class="er-warn">
-									You already have an event at this coordinate ({short(p.overwrites)}); your
-									copy replaces it (NIP-54 forks keep the d).
+									You already have an event at this coordinate ({short(p.overwrites)});
+									{p.route === 'new_address'
+										? 'signing replaces it.'
+										: 'your copy replaces it (NIP-54 forks keep the d).'}
 								</div>
 							{/if}
 							{#if p.title_changed}

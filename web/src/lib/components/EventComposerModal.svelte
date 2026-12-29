@@ -83,22 +83,47 @@
 	// field the templates declare.
 	const addressable = $derived(kindNumber !== null && kindNumber >= 30000 && kindNumber < 40000);
 	const customNeedsD = $derived(isCustom && addressable);
-	let minting = $state(false);
-	async function mintD() {
-		if (minting || posting) return;
-		minting = true;
-		try {
-			values.d = (await api.mintEventD()).d;
-		} catch (e) {
-			app.pushToast(api.errorMessage(e, 'Could not mint an identifier'), 'error');
-		} finally {
-			minting = false;
-		}
-	}
-	/** A `d` field the user fills by generating or pasting (a transformed
-	 *  `d`, e.g. a bookmark URL, is pasted only). */
+	// Generated fields (a minted `d`, `published_at`) fill themselves in and
+	// stay greyed until unlocked. The minted identifier is held apart from
+	// `values`: another template's `d` may be something else (a URL).
+	let mintedD = $state('');
+	api.mintEventD().then(
+		(r) => (mintedD = r.d),
+		(e) => app.pushToast(api.errorMessage(e, 'Could not mint an identifier'), 'error')
+	);
+	let unlocked = $state<Record<string, boolean>>({
+		d: !prefill && !!(draft?.values?.d ?? '').trim(),
+		published_at: !prefill && !!(draft?.values?.published_at ?? '').trim()
+	});
+	/** Values of the last engine preview, for a locked field to show. */
+	let previewTags = $state<string[][]>([]);
+	/** A `d` the engine can mint (a transformed one, e.g. a bookmark's URL,
+	 *  is typed). */
 	function mintable(f: api.EventTagField): boolean {
 		return f.name === 'd' && !f.transform;
+	}
+	function lockable(f: api.EventTagField): boolean {
+		return mintable(f) || !!f.generated;
+	}
+	/** What a locked field will be published with. An edited event keeps its
+	 *  own; a new one gets the minted `d`, the rest from the preview. */
+	function lockedValue(name: string): string {
+		if (values[name]?.trim() && editing) return values[name];
+		return name === 'd' ? mintedD : (previewTags.find((t) => t[0] === name)?.[1] ?? '');
+	}
+	function unlock(name: string) {
+		if (posting || unlocked[name]) return;
+		values[name] = lockedValue(name);
+		unlocked[name] = true;
+	}
+	function relock(name: string) {
+		values[name] = prefill?.tags.find((t) => t[0] === name)?.[1] ?? '';
+		unlocked[name] = false;
+	}
+	/** The value a field sends: a locked one only what it must (the `d`). */
+	function sent(name: string, isLockable: boolean): string {
+		if (!isLockable || unlocked[name] || editing) return values[name] ?? '';
+		return name === 'd' ? mintedD : '';
 	}
 
 	// Confirm mode: see the modal-yield rule in feat-ui-patterns — hide
@@ -140,12 +165,13 @@
 		const tags: string[][] = [];
 		if (template) {
 			for (const f of template.tags) {
-				const raw = values[f.name] ?? '';
+				const raw = sent(f.name, lockable(f));
 				if (f.multi) for (const v of splitMulti(raw)) tags.push([f.name, v]);
 				else if (raw.trim()) tags.push([f.name, raw.trim()]);
 			}
 		}
-		if (customNeedsD && (values.d ?? '').trim()) tags.push(['d', values.d.trim()]);
+		const customD = customNeedsD ? sent('d', true).trim() : '';
+		if (customD) tags.push(['d', customD]);
 		for (const r of extra) {
 			if (r.name.trim()) tags.push([r.name.trim(), r.value.trim(), ...(r.rest ?? [])]);
 		}
@@ -186,6 +212,7 @@
 				if (my !== token) return;
 				problems = resp.problems;
 				jsonText = JSON.stringify(resp.event, null, 2);
+				previewTags = (resp.event.tags as string[][] | undefined) ?? [];
 				previewErr = null;
 				previewed = true;
 			} catch (e) {
@@ -296,6 +323,32 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+<!-- A generated value: greyed, unlocked by a click on it or on "change". -->
+{#snippet generatedInput(name: string, bad: boolean)}
+	<div class="evc-row">
+		{#if unlocked[name]}
+			<input
+				id="evc-f-{name}"
+				class="evc-input evc-mono {bad ? 'evc-input--bad' : ''}"
+				data-entry
+				bind:value={values[name]}
+				disabled={posting}
+			/>
+			<button class="evc-btn" onclick={() => relock(name)} disabled={posting}>use default</button>
+		{:else}
+			<input
+				id="evc-f-{name}"
+				class="evc-input evc-mono evc-input--locked"
+				readonly
+				title="Click to change"
+				value={lockedValue(name)}
+				onclick={() => unlock(name)}
+			/>
+			<button class="evc-btn" onclick={() => unlock(name)} disabled={posting}>change</button>
+		{/if}
+	</div>
+{/snippet}
+
 <!-- One field: label row (name, required star, fixed chips, derived badge),
      the widget for its type, then the engine's problems or the hint. -->
 {#snippet field(f: api.EventTagField)}
@@ -330,20 +383,8 @@
 				<option value="true">true</option>
 				<option value="false">false</option>
 			</select>
-		{:else if mintable(f)}
-			<div class="evc-row">
-				<input
-					id="evc-f-{f.name}"
-					class="evc-input evc-mono {errs.length ? 'evc-input--bad' : ''}"
-					data-entry
-					placeholder="paste an existing identifier, or generate"
-					bind:value={values[f.name]}
-					disabled={posting}
-				/>
-				<button class="evc-btn" onclick={mintD} disabled={posting || minting}>
-					{minting ? '…' : 'generate'}
-				</button>
-			</div>
+		{:else if lockable(f)}
+			{@render generatedInput(f.name, errs.length > 0)}
 		{:else}
 			<input
 				id="evc-f-{f.name}"
@@ -464,19 +505,7 @@
 						<label class="evc-label" for="evc-f-d">
 							identifier<span class="evc-req" title="required">*</span>
 						</label>
-						<div class="evc-row">
-							<input
-								id="evc-f-d"
-								class="evc-input evc-mono {errs.length ? 'evc-input--bad' : ''}"
-								data-entry
-								placeholder="paste an existing identifier, or generate"
-								bind:value={values.d}
-								disabled={posting}
-							/>
-							<button class="evc-btn" onclick={mintD} disabled={posting || minting}>
-								{minting ? '…' : 'generate'}
-							</button>
-						</div>
+						{@render generatedInput('d', errs.length > 0)}
 						{#each errs as m (m)}
 							<div class="evc-detail evc-detail--bad">{m}</div>
 						{/each}
@@ -756,6 +785,12 @@
 	.evc-input:focus {
 		outline: none;
 		border-color: var(--id-yours);
+	}
+	.evc-input--locked {
+		color: var(--fg-muted);
+		background: transparent;
+		border-style: dashed;
+		cursor: pointer;
 	}
 	.evc-input--bad {
 		border-color: var(--error, #e06c75);

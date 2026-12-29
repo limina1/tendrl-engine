@@ -5518,16 +5518,16 @@ pub struct DiscussionPublishResponse {
     pub broadcast: BroadcastResponse,
 }
 
-/// When the article at `kind:pubkey:d` was first published, from every
-/// version in the local store (nostrdb keeps them all). `None` for other
-/// kinds and for an article never seen.
+/// When the event at `kind:pubkey:d` was first published, from every
+/// version in the local store (nostrdb keeps them all). `None` for kinds
+/// that carry no `published_at` and for an event never seen.
 pub(crate) fn first_published(
     engine: &Engine,
     kind: u32,
     pubkey: &str,
     d: &str,
 ) -> Result<Option<i64>, EngineError> {
-    if kind != crate::publication::article::KIND_ARTICLE || pubkey.len() != 64 {
+    if !crate::publication::article::carries_published_at(kind) || pubkey.len() != 64 {
         return Ok(None);
     }
     let versions = crate::query::query_local(
@@ -5537,8 +5537,9 @@ pub(crate) fn first_published(
     Ok(crate::publication::article::first_published(&versions))
 }
 
-/// Generate an atomic event's `published_at` (NIP-23 only): the original's
-/// when `d` replaces an article already published, else now.
+/// Generate an atomic event's `published_at` (`PUBLISHED_AT_KINDS`): the
+/// author's own, else the original's when `d` replaces an event already
+/// published, else now.
 pub(crate) fn stamp_article_published_at(
     engine: &Engine,
     kind: u32,
@@ -5547,26 +5548,148 @@ pub(crate) fn stamp_article_published_at(
     d_tag: Option<&str>,
     tags: &mut Vec<crate::publication::compose::TagEntry>,
 ) -> Result<(), EngineError> {
-    if kind != crate::publication::article::KIND_ARTICLE {
+    if !crate::publication::article::carries_published_at(kind) {
         return Ok(());
     }
-    let d = d_tag
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| ComposeState::generate_d_tag(title));
+    let d = crate::publication::article::atomic_identifier(kind, title, d_tag, tags);
     let first = first_published(engine, kind, pubkey, &d)?.unwrap_or_else(unix_now_i64);
     let own: Vec<Vec<String>> = tags
         .iter()
         .filter(|t| t.name == "published_at")
         .map(|t| vec![t.name.clone(), t.value.clone()])
         .collect();
-    let at = crate::publication::article::published_at_of(&own).unwrap_or(first);
+    let at = crate::publication::article::own_published_at(&own)
+        .map_err(EngineError::BadRequest)?
+        .unwrap_or(first);
     tags.retain(|t| t.name != "published_at");
     tags.push(crate::publication::compose::TagEntry::verbatim(
         "published_at",
         vec![at.to_string()],
     ));
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ComposeDefaultsRequest {
+    pub kind: u32,
+    #[serde(default)]
+    pub title: String,
+    /// The author's own `d`, when they set one.
+    #[serde(default)]
+    pub d: Option<String>,
+    /// The identifier the draft already has (a resumed publication).
+    #[serde(default)]
+    pub d_tag: Option<String>,
+    /// Editing: the id of the version being edited.
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+/// A generated tag as the composer shows it, locked until the author
+/// changes it.
+#[derive(Debug, Serialize)]
+pub struct GeneratedTag {
+    pub name: &'static str,
+    /// What signing will write; `None` = minted when signed.
+    pub value: Option<String>,
+    /// `title` | `event` | `draft` | `minted` | `declared` |
+    /// `first_version` | `now`
+    pub source: &'static str,
+    /// What an unlocked, still empty field starts from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    pub editable: bool,
+}
+
+/// POST /api/v1/compose/defaults — the tags the engine generates for this
+/// kind and title (`d`, `published_at`), and the event of mine that signing
+/// under that address would replace. Reads only the local store.
+pub async fn compose_defaults_handler(
+    State(engine): State<AppState>,
+    Extension(signing): Extension<crate::signing::SigningController>,
+    Json(req): Json<ComposeDefaultsRequest>,
+) -> Result<Json<Value>, EngineError> {
+    use crate::publication::article;
+    let me = signing
+        .active_pubkey()
+        .await
+        .or_else(|| engine.my_pubkey())
+        .unwrap_or_default();
+    let base = match req.base.as_deref() {
+        Some(id) => crate::query::query_by_id(engine.ndb(), id)?,
+        None => None,
+    };
+    let text = |ev: &Value, name: &str| {
+        crate::publication::event_util::event_tags(ev)
+            .into_iter()
+            .find(|t| t.first().map(String::as_str) == Some(name))
+            .and_then(|t| t.get(1).cloned())
+    };
+    let owner = base
+        .as_ref()
+        .and_then(|b| b.get("pubkey").and_then(Value::as_str))
+        .unwrap_or(&me)
+        .to_string();
+    // Someone else's event forks: the copy keeps their tags.
+    let editable = owner == me || base.is_none();
+    let base_d = base.as_ref().and_then(|b| text(b, "d"));
+    let is_index = req.kind == KIND_PUBLICATION_INDEX as u32;
+    let slug = article::default_identifier(req.kind, &req.title);
+    let slug = (!slug.is_empty()).then_some(slug);
+    let draft_d = req.d_tag.clone().filter(|d| !d.is_empty());
+    let (value, source, suggestion) = match (&base_d, is_index, draft_d) {
+        (Some(d), _, _) => (Some(d.clone()), "event", None),
+        (None, true, Some(d)) => (Some(d), "draft", None),
+        (None, true, None) => (None, "minted", slug),
+        (None, false, _) => (slug, "title", None),
+    };
+    let own_d = req
+        .d
+        .as_deref()
+        .map(|d| article::clean_identifier(req.kind, d))
+        .filter(|d| !d.is_empty());
+    let d = own_d.or_else(|| value.clone());
+    let mut tags = vec![GeneratedTag { name: "d", value, source, suggestion, editable }];
+
+    if article::carries_published_at(req.kind) {
+        // An edited event keeps its own history, whatever `d` it moves to.
+        let of = base_d.as_ref().or(d.as_ref());
+        let declared = base
+            .as_ref()
+            .and_then(|b| article::published_at_of(&crate::publication::event_util::event_tags(b)));
+        let first = match of {
+            Some(d) => first_published(&engine, req.kind, &owner, d)?,
+            None => None,
+        };
+        let (at, source) = match (declared, first) {
+            (Some(at), _) => (Some(at), "declared"),
+            (None, Some(at)) => (Some(at), "first_version"),
+            (None, None) => (None, "now"),
+        };
+        tags.push(GeneratedTag {
+            name: "published_at",
+            value: at.map(|t| t.to_string()),
+            source,
+            suggestion: at.is_none().then(|| unix_now_i64().to_string()),
+            editable,
+        });
+    }
+
+    // Signing under an address of mine that is already taken replaces it.
+    let taken = match &d {
+        Some(d) if me.len() == 64 && editable && base_d.as_ref() != Some(d) => engine
+            .get_addressable(req.kind as u64, &me, d, FetchPolicy::LocalOnly)
+            .await?,
+        _ => None,
+    };
+    let replaces = taken.map(|ev| {
+        json!({
+            "id": ev.get("id"),
+            "title": text(&ev, "title"),
+            "created_at": ev.get("created_at"),
+        })
+    });
+    Ok(Json(json!({ "d": d, "tags": tags, "replaces": replaces })))
 }
 
 pub(crate) fn unix_now_i64() -> i64 {
@@ -6412,6 +6535,27 @@ fn event_from_form(
     crate::event_template::build(&reg, form, unix_now_i64()).map_err(EngineError::BadRequest)
 }
 
+/// Generate a form event's `published_at` when its kind carries one and
+/// the form left it blank. A written value is the form's to validate.
+fn stamp_form_published_at(
+    engine: &AppState,
+    built: &mut crate::event_template::Built,
+    me: Option<&str>,
+) -> Result<(), EngineError> {
+    use crate::publication::article;
+    let ev = &mut built.event;
+    if !article::carries_published_at(ev.kind) || ev.tags.iter().any(|t| t[0] == "published_at") {
+        return Ok(());
+    }
+    let d = ev.tags.iter().find(|t| t[0] == "d").and_then(|t| t.get(1)).cloned();
+    let first = match (me, d) {
+        (Some(pk), Some(d)) => first_published(engine, ev.kind, pk, &d)?,
+        _ => None,
+    };
+    article::stamp_published_at(ev.kind, &mut ev.tags, first.unwrap_or(ev.created_at));
+    Ok(())
+}
+
 /// POST /api/v1/event/preview — `{event, problems}`: the exact unsigned
 /// template `publish` would sign (client tag stamped, pubkey filled when
 /// a signer is active) and the validation findings, so the form can show
@@ -6423,10 +6567,10 @@ pub async fn event_preview_handler(
     Json(req): Json<EventComposeRequest>,
 ) -> Result<Json<serde_json::Value>, EngineError> {
     let mut built = event_from_form(&engine, &req.form)?;
+    let me = require_active_pubkey(&signing).await.ok();
+    stamp_form_published_at(&engine, &mut built, me.as_deref())?;
     crate::signing::ensure_client_tag(&mut built.event.tags);
-    if let Ok(pk) = require_active_pubkey(&signing).await {
-        built.event.pubkey = Some(pk);
-    }
+    built.event.pubkey = me;
     Ok(Json(json!({ "event": built.event, "problems": built.problems })))
 }
 
@@ -6437,7 +6581,9 @@ pub async fn event_publish_handler(
     Extension(signing): Extension<crate::signing::SigningController>,
     Json(req): Json<EventComposeRequest>,
 ) -> Result<Json<DiscussionPublishResponse>, EngineError> {
-    let built = event_from_form(&engine, &req.form)?;
+    let mut built = event_from_form(&engine, &req.form)?;
+    let me = require_active_pubkey(&signing).await?;
+    stamp_form_published_at(&engine, &mut built, Some(&me))?;
     if !built.is_ok() {
         let msg = built
             .problems
@@ -6677,6 +6823,11 @@ pub async fn save_draft_handler(
 ) -> Result<Json<Value>, EngineError> {
     let store = draft_store(&engine)?;
     let mut compose = compose_from_draft_request(req);
+    // A publication's own `d` is the draft's identity too; an atomic draft
+    // keeps it in its tags (its `d_tag` only groups the saved versions).
+    if compose.kind.is_none_or(|k| k == KIND_PUBLICATION_INDEX as u32) {
+        compose.absorb_identifier();
+    }
     // The d-tag (nanoid) is the article's identity; the title is just a label.
     // Versions group by d-tag, NOT title — two articles may share a title
     // (different d-tags) and one article may be renamed (same d-tag, new title).
@@ -7433,6 +7584,7 @@ pub async fn publish_handler(
         })
         .collect();
     compose.d_tag = req.d_tag.clone();
+    compose.absorb_identifier();
     compose.format = req.format.clone();
     compose.stamp_section_mimetypes()?;
 
@@ -7596,6 +7748,7 @@ pub async fn publish_preview_handler(
         })
         .collect();
     compose.d_tag = req.d_tag.clone();
+    compose.absorb_identifier();
     compose.format = req.format.clone();
     compose.stamp_section_mimetypes()?;
 
@@ -7729,6 +7882,7 @@ fn compose_block_state_from_request(
     for t in tags {
         state.tags.push(TagEntry::from(t));
     }
+    state.absorb_identifier();
     state.source_publication_addr = source_publication_addr.map(|n| n.into_naddr());
     state.source_publication_event_id = source_publication_event_id;
 

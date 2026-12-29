@@ -474,9 +474,19 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   tags panel) replace the base's own tags, never `ENGINE_TAGS`; a tag-only
   edit counts as a change (`EditPlan.tags_added` / `tags_removed`, shown in
   the review), as does a title-only one (`title_before`). An own 30040 is
-  editable here for title + tags alone. `publication/article.rs` generates a 30023's `published_at`:
-  the declared one, else the earliest known version's `created_at`, else
-  now. `image` / `summary` are optional composer fields (`OPTIONAL_TAGS`);
+  editable here for title + tags alone. `publication/article.rs` owns the **generated
+  tags**: `d` (atomic: the title's slug, NIP-54 `normalize` for a 30818;
+  30040: a nanoid) and `published_at` on `PUBLISHED_AT_KINDS` (30023, 30402/3,
+  39701, 34235/6): the declared one, else the earliest known version's
+  `created_at`, else now. The author overrides either by writing that tag in
+  their own tags (empty = unset; no extra wire field, so drafts, preview,
+  publish and edit all carry it). `POST /api/v1/compose/defaults` returns the
+  generated values + the event of mine that `d` would replace; the tags panel
+  shows them greyed until "change". On an edit, a set `published_at` is a
+  change by itself; another `d` is `EditRoute::NewAddress` (own 30023 / 30818
+  / 30817 only — the published event stays). A kind template's
+  `"generated": true` field is locked the same way in the event composer.
+  Per-kind optional composer fields = `OPTIONAL_TAGS` (`types.ts`);
   event tags load through `tagFromEvent`, so commas never split. Status of an
   818 = the owner's newest kind-7 (`+` merged, `−` declined). API:
   `POST /api/v1/section-edit/{preview,publish}`, `GET /api/v1/merge-requests`,

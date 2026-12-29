@@ -3767,17 +3767,16 @@ pub fn build_atomic_event(
 ) -> Value {
     use serde_json::json;
 
-    let d = d_tag
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| ComposeState::generate_d_tag(title));
+    let d = article::atomic_identifier(kind, title, d_tag, tags);
 
     let mut ev_tags: Vec<Value> = vec![json!(["d", d])];
     if !title.is_empty() {
         ev_tags.push(json!(["title", title]));
     }
     for tag_vec in ComposeState::tags_to_nostr_format(tags) {
-        ev_tags.push(serde_json::to_value(tag_vec).unwrap_or(json!([])));
+        if tag_vec[0] != "d" {
+            ev_tags.push(serde_json::to_value(tag_vec).unwrap_or(json!([])));
+        }
     }
 
     tree_emit::sign_event(kind as u64, pubkey, timestamp, &ev_tags, content, secret_hex)

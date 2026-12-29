@@ -28,7 +28,9 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::publication::article::stamp_published_at;
+use crate::publication::article::{
+    carries_published_at, clean_identifier, own_published_at, published_at_of, stamp_published_at,
+};
 use crate::publication::event_util::{coord_parts, event_coordinate, event_tags};
 use crate::publication::merge_request::{derivative_index, fork_section, line_diff, DiffHunk};
 use crate::signing::EventTemplate;
@@ -45,6 +47,8 @@ pub struct SectionEdit {
     /// The author's own tags (the composer's tags panel): when set, they
     /// replace the base's — engine-set and reference tags (`ENGINE_TAGS`)
     /// stay as the engine manages them. `None` keeps the base's tags.
+    /// Two engine tags may be overridden by writing them here: an article's
+    /// `published_at`, and the `d` of an own atomic event (a new address).
     pub tags: Option<Vec<Vec<String>>>,
     /// An article's first publication time, when the caller knows versions
     /// older than the base; `None` falls back to the base's `created_at`.
@@ -64,6 +68,9 @@ pub const ENGINE_TAGS: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum EditRoute {
     Republish,
+    /// An own atomic event under another `d`: a separate event; the edited
+    /// one stays where it is.
+    NewAddress,
     ForkIntoIndex,
     ForkAndRequest,
 }
@@ -177,6 +184,14 @@ fn edited_tags(
         tags.push(vec!["m".into(), format.to_string()]);
     }
     tags
+}
+
+/// Put the author's own `published_at` in place of whatever is declared.
+fn set_published_at(tags: &mut Vec<Vec<String>>, own: Option<i64>) {
+    if let Some(at) = own {
+        tags.retain(|t| tag_name(t) != "published_at");
+        tags.push(vec!["published_at".into(), at.to_string()]);
+    }
 }
 
 /// Kinds this module edits: the publication section, the atomic long-form /
@@ -314,7 +329,32 @@ pub fn plan(
         .map(str::trim)
         .is_some_and(|t| !t.is_empty() && t != old_title);
     let format_changed = !is_index && own_m.or_else(|| crate::mimetype::for_kind(kind as u64)) != Some(format.as_str());
-    let (tags_added, tags_removed) = tag_changes(&event_tags(base), edit);
+    let (mut tags_added, mut tags_removed) = tag_changes(&event_tags(base), edit);
+    // The two generated tags the author may set: only a value that differs
+    // from the base's is a change.
+    let own_rows = edit.tags.as_deref().unwrap_or(&[]);
+    let own_date = if carries_published_at(kind) { own_published_at(own_rows)? } else { None };
+    let base_date = published_at_of(&event_tags(base));
+    if own_date.is_some() && own_date != base_date {
+        let row = |at: i64| vec!["published_at".to_string(), at.to_string()];
+        tags_added.extend(own_date.map(row));
+        tags_removed.extend(base_date.map(row));
+    }
+    let base_d = coord_parts(&base_coord).map(|(_, _, d)| d.to_string()).unwrap_or_default();
+    let new_d = own_rows
+        .iter()
+        .filter(|t| tag_name(t) == "d")
+        .filter_map(|t| t.get(1))
+        .map(|d| clean_identifier(kind, d))
+        .find(|d| !d.is_empty())
+        .filter(|d| *d != base_d)
+        // Anywhere else a `d` row is ignored, like any engine tag: a fork's
+        // is the engine's, and publications point at a section's.
+        .filter(|_| owner == editor && kind != 30041 && !is_index);
+    if let Some(d) = &new_d {
+        tags_added.push(vec!["d".into(), d.clone()]);
+        tags_removed.push(vec!["d".into(), base_d.clone()]);
+    }
     let unchanged = old_content == edit.content
         && !title_changed
         && !format_changed
@@ -343,9 +383,19 @@ pub fn plan(
     if owner == editor {
         let mut tags = edited_tags(event_tags(base), old_content, edit, stamp_fmt);
         refresh_derived_tags(&event_tags(base), &mut tags);
+        set_published_at(&mut tags, own_date);
         stamp_published_at(kind, &mut tags, first_published);
+        let (route, section_coordinate) = match &new_d {
+            Some(d) => {
+                if let Some(t) = tags.iter_mut().find(|t| tag_name(t) == "d") {
+                    *t = vec!["d".into(), d.clone()];
+                }
+                (EditRoute::NewAddress, format!("{kind}:{editor}:{d}"))
+            }
+            None => (EditRoute::Republish, base_coord.clone()),
+        };
         return Ok(EditPlan {
-            route: EditRoute::Republish,
+            route,
             kind,
             base_coordinate: base_coord.clone(),
             base_id,
@@ -357,7 +407,7 @@ pub fn plan(
                 content: edit.content.clone(),
                 pubkey: Some(editor.to_string()),
             },
-            section_coordinate: base_coord,
+            section_coordinate,
             index: None,
             hunks,
             title_changed,
@@ -376,6 +426,7 @@ pub fn plan(
     };
     fork.tags = edited_tags(fork.tags, old_content, edit, stamp_fmt);
     refresh_derived_tags(&event_tags(base), &mut fork.tags);
+    set_published_at(&mut fork.tags, own_date);
     stamp_published_at(kind, &mut fork.tags, first_published);
     fork.content = edit.content.clone();
     let fork_d = fork
@@ -774,7 +825,7 @@ mod tests {
             t[0][1].clone()
         };
         let dated = article(json!([["published_at", "5"]]));
-        let mut e = tag_edit(&[&["t", "x"], &["published_at", "77"]]);
+        let mut e = tag_edit(&[&["t", "x"]]);
         e.first_published = Some(3);
         assert_eq!(at(&dated, &e), "5");
         let bare = article(json!([]));
@@ -783,6 +834,43 @@ mod tests {
         assert_eq!(at(&bare, &e), "10", "else the edited version's own time");
         // a missing tag alone is not an edit
         assert!(plan(&bare, None, ALICE, &tag_edit(&[]), "", false, 99).unwrap().unchanged);
+    }
+
+    #[test]
+    fn the_author_may_set_published_at() {
+        let go = |base: &Value, e: &SectionEdit| plan(base, None, ALICE, e, "", false, 99);
+        let row = |v: &str| vec!["published_at".to_string(), v.to_string()];
+        let dated = article(json!([["published_at", "5"]]));
+        let p = go(&dated, &tag_edit(&[&["published_at", "3"]])).unwrap();
+        assert!(!p.unchanged, "a new date alone republishes");
+        assert_eq!((p.tags_added, p.tags_removed), (vec![row("3")], vec![row("5")]));
+        assert_eq!(tag(&p.section, "published_at"), vec![&row("3")]);
+        assert!(go(&dated, &tag_edit(&[&["published_at", "5"]])).unwrap().unchanged);
+        // anchoring an article that never declared one is a change
+        let bare = article(json!([]));
+        let p = go(&bare, &tag_edit(&[&["published_at", "10"]])).unwrap();
+        assert!(!p.unchanged && p.tags_removed.is_empty());
+        assert!(go(&bare, &tag_edit(&[&["published_at", ""]])).unwrap().unchanged);
+        assert!(go(&bare, &tag_edit(&[&["published_at", "soon"]])).is_err());
+    }
+
+    #[test]
+    fn another_d_is_a_separate_event_and_own_atomic_only() {
+        let base = article(json!([["published_at", "5"]]));
+        let e = tag_edit(&[&["d", "moved"]]);
+        let p = plan(&base, None, ALICE, &e, "", false, 99).unwrap();
+        assert_eq!(p.route, EditRoute::NewAddress);
+        assert_eq!(p.section_coordinate, format!("30023:{ALICE}:moved"));
+        assert_eq!(tag(&p.section, "d"), vec![&vec!["d".to_string(), "moved".into()]]);
+        assert_eq!(tag(&p.section, "published_at")[0][1], "5");
+        assert!(!p.unchanged);
+        let same_d = event_tags(&base)[0][1].clone();
+        assert!(plan(&base, None, ALICE, &tag_edit(&[&["d", &same_d]]), "", false, 99).unwrap().unchanged);
+        // a fork or a section ignores it, like any engine tag
+        let fork = plan(&base, None, BOB, &e, "", false, 99).unwrap();
+        assert_eq!((fork.route, tag(&fork.section, "d")[0][1].as_str()), (EditRoute::ForkAndRequest, same_d.as_str()));
+        let own = plan(&section(ALICE, "body"), None, ALICE, &e, "", false, 99).unwrap();
+        assert_eq!((own.route, tag(&own.section, "d")[0][1].as_str()), (EditRoute::Republish, "s1"));
     }
 
     #[test]

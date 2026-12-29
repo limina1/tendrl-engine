@@ -862,6 +862,10 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
             "/api/v1/publish/preview",
             post(api::publish_preview_handler),
         )
+        .route(
+            "/api/v1/compose/defaults",
+            post(api::compose_defaults_handler),
+        )
         .route("/api/v1/publish/blocks", post(api::publish_blocks_handler))
         .route(
             "/api/v1/publish/blocks/preview",

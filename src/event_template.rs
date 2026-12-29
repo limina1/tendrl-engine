@@ -87,6 +87,10 @@ pub struct TagField {
     pub auto: Option<String>,
     #[serde(default)]
     pub transform: Option<Transform>,
+    /// The form fills this in itself (a minted `d`, the first publication
+    /// time) and shows it locked until the user chooses to change it.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

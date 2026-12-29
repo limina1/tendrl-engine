@@ -129,8 +129,6 @@ export type ComposeEdit = {
 	/** Publication edits: the index as opened, so a title- or tag-only change
 	 *  is seen and republished on its own. */
 	index?: { id: string; title: string; content: string; tags: TagEntry[] };
-	/** Atomic: the `published_at` the edited version declares. */
-	publishedAt?: number;
 	title: string;
 };
 
@@ -3661,8 +3659,9 @@ function _createAppState() {
 	}
 
 	// ── Edit from an event menu ──────────────────────────────────────────
-	// Tags the engine sets itself (or that bind an event to its place) are
-	// not the author's to edit; everything else loads into the tags panel.
+	// Tags the engine sets itself (or that bind an event to its place) don't
+	// load into the tags panel; everything else does. A `d` / `published_at`
+	// the author unlocks there is added as an override.
 	const STRUCTURAL_TAGS = new Set([
 		'd', 'title', 'a', 'e', 'p', 'm', 'client', 'T', 'N', 'auto-update', 'alt',
 		'E', 'A', 'K', 'P', 'published_at', 'format', 'w', 'q', 'ref'
@@ -3775,7 +3774,6 @@ function _createAppState() {
 			owner: ev.pubkey,
 			own: !!me && ev.pubkey === me,
 			baseId: ev.id,
-			publishedAt: Number(tagOf(ev, 'published_at')) || undefined,
 			title
 		};
 		navigateToCompose();

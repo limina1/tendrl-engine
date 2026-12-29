@@ -7,7 +7,7 @@
 	import { OPTIONAL_TAGS, wireTag } from '$lib/types';
 	import type { DraftSummary } from '$lib/api';
 	import { resolveNostrdown, search } from '$lib/api';
-	import type * as api from '$lib/api';
+	import * as api from '$lib/api';
 	import { EditorView } from '@codemirror/view';
 	import { Compartment } from '@codemirror/state';
 	import {
@@ -23,6 +23,7 @@
 	import ReferenceBuilderModal from './ReferenceBuilderModal.svelte';
 	import ItemBadge from './ItemBadge.svelte';
 	import TagsPanel from './TagsPanel.svelte';
+	import { onKindsIngested } from '$lib/network/ingest';
 	import FormatToolbar from './FormatToolbar.svelte';
 	import {
 		wysiwyg,
@@ -1023,22 +1024,65 @@
 	/** Tags panel tab: the publication's (or the event's) tags, or the
 	 *  cursor's section. */
 	let railTab = $state<'doc' | 'section'>('doc');
-	/** NIP-23's `published_at` is the engine's: now on a first publish, the
-	 *  original's ever after. */
-	const publishedAtLabel = $derived(
-		app.composeEdit?.publishedAt
-			? `published_at ${new Date(app.composeEdit.publishedAt * 1000).toLocaleDateString()} (original)`
-			: app.composeEdit
-				? 'published_at (first version)'
-				: 'published_at (first publish)'
-	);
-	const autoDocTags = $derived(
+	/** The tags the engine generates and the author may override (`d`,
+	 *  `published_at`): one atomic event, or a publication not yet tied to a
+	 *  published one. A section keeps its d — publications point at it. */
+	const showDefaults = $derived(
 		isAtomic
-			? ['d', 'title', `m ${composeFormat}`, ...(composeKind === 30023 ? [publishedAtLabel] : [])]
-			: isNotes
-				? []
-				: ['d', 'title', 'a × ' + detectedSections.length, 'auto-update']
+			? !isNoteEdit
+			: !isNotes && composeKind === 30040 && !app.composeEdit && !compose.source_publication_addr
 	);
+	let defaults = $state<api.ComposeDefaults | null>(null);
+	let ingestTick = $state(0);
+	$effect(() => {
+		const kind = composeKind;
+		return onKindsIngested([kind], () => ingestTick++);
+	});
+	let defaultsTurn = 0;
+	$effect(() => {
+		void ingestTick;
+		void app.identityStatus?.pubkey;
+		const mine = ++defaultsTurn;
+		if (!showDefaults) {
+			defaults = null;
+			return;
+		}
+		const req = {
+			kind: composeKind,
+			title: isAtomic ? atomicParsed.title : compose.title,
+			d: compose.tags.find((t) => t.name === 'd')?.value || undefined,
+			d_tag: app.composeDTag ?? undefined,
+			base: isAtomic ? app.composeEdit?.baseId : undefined
+		};
+		const timer = setTimeout(() => {
+			api.composeDefaults(req).then(
+				(r) => {
+					if (mine === defaultsTurn) defaults = r;
+				},
+				() => {
+					if (mine === defaultsTurn) defaults = null;
+				}
+			);
+		}, 250);
+		return () => clearTimeout(timer);
+	});
+	/** What the current identifier means for what is already published. */
+	const identifierNote = $derived.by(() => {
+		if (!defaults) return '';
+		const taken = defaults.replaces;
+		if (taken) return `Signing replaces your “${taken.title || defaults.d}” — it has this d.`;
+		const was = defaults.tags.find((t) => t.name === 'd');
+		return app.composeEdit && was?.value && defaults.d !== was.value
+			? 'A different d is a separate event: the published one stays as it is.'
+			: '';
+	});
+	const autoDocTags = $derived.by(() => {
+		if (isNotes && !isAtomic) return [];
+		const all = isAtomic
+			? ['d', 'title', `m ${composeFormat}`]
+			: ['d', 'title', 'a × ' + detectedSections.length, 'auto-update'];
+		return all.filter((n) => !defaults?.tags.some((t) => t.name === n));
+	});
 
 	// --- Edit from an event menu: Sign opens the review (EditReviewModal) ---
 
@@ -1430,7 +1474,9 @@
 				<TagsPanel
 					tags={compose.tags}
 					auto={autoDocTags}
-					optional={OPTIONAL_TAGS[composeKind] ?? []}
+					optional={isNotes ? [] : (OPTIONAL_TAGS[composeKind] ?? [])}
+					generated={defaults?.tags ?? []}
+					note={identifierNote}
 					onupdate={updateTags}
 				/>
 			{/if}

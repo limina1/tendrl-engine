@@ -2144,6 +2144,7 @@ async fn publish_publication(cx: &ToolCx, input: Value) -> Result<Value> {
         compose.title = title.clone();
         compose.tags = tag_pairs(input.get("tags"));
         compose.d_tag = d_tag.clone();
+        compose.absorb_identifier();
         compose.format = input.get("format").and_then(Value::as_str).map(String::from);
         compose.sections = sections
             .iter()

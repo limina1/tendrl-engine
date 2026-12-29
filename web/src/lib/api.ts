@@ -1821,6 +1821,38 @@ export function previewPublication(req: PublishRequest) {
 	});
 }
 
+/** A tag the engine generates, shown locked until the author changes it. */
+export interface GeneratedTag {
+	name: 'd' | 'published_at';
+	/** What signing writes; null = decided when signed. */
+	value: string | null;
+	source: 'title' | 'event' | 'draft' | 'minted' | 'declared' | 'first_version' | 'now';
+	/** What the field starts from when unlocked with no value yet. */
+	suggestion?: string;
+	editable: boolean;
+}
+
+export interface ComposeDefaults {
+	d: string | null;
+	tags: GeneratedTag[];
+	/** The event of mine that signing under this `d` replaces. */
+	replaces: { id: string; title: string | null; created_at: number } | null;
+}
+
+/** The tags the engine will generate for this kind and title. */
+export function composeDefaults(req: {
+	kind: number;
+	title: string;
+	d?: string;
+	d_tag?: string;
+	base?: string;
+}) {
+	return fetchJson<ComposeDefaults>('/api/v1/compose/defaults', {
+		method: 'POST',
+		body: JSON.stringify(req)
+	});
+}
+
 // Block-based publish (NIP-54-style fork support).
 //
 // Each block is one of:
@@ -2825,6 +2857,9 @@ export interface EventTagField {
 	/** Engine-side rewrite of the value (e.g. a bookmark's `d` = URL sans
 	 *  scheme) — such a `d` is pasted, never generated. */
 	transform?: string | null;
+	/** Filled in for the user (a minted `d`, the first publication time)
+	 *  and locked until they choose to change it. */
+	generated?: boolean;
 }
 
 export interface KindTemplate {
@@ -4642,7 +4677,7 @@ export function removeHistory(coord: string) {
 // 30817): own → republish under the same d; someone else's → a fork under
 // the editor's key + a kind-818 merge request to the owner.
 
-export type EditRoute = 'republish' | 'fork_into_index' | 'fork_and_request';
+export type EditRoute = 'republish' | 'new_address' | 'fork_into_index' | 'fork_and_request';
 
 export interface DiffHunkLine {
 	kind: 'context' | 'removed' | 'added';
