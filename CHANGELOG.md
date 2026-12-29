@@ -1,3 +1,7 @@
+## v0.28.1 — 2026-12-29
+
+- feat(feed): list only authors with a profile by default
+
 ## v0.28.0 — 2026-12-29
 
 - feat(compose): per-kind default tags; d and published_at locked until changed
