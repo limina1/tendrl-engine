@@ -3369,3 +3369,24 @@ Android: the WebView's file chooser (wry =onShowFileChooser=) opens from the
 same KB upload; the =accept= list carries =application/epub+zip= so the
 picker matches EPUBs by type. Build + install per "Android build" above
 (=install -r=, never uninstall).
+
+* Publication of any kind: menu contents, videos, link popup (branch =feat/publication-any-kind=)
+
+A local relay only — write =relays.json= *before* the first boot, or the
+engine seeds itself with public relays.
+
+#+begin_src bash
+F=/tmp/any-kind; scripts/verify/any-kind-fixture.sh $F      # needs nak, ffmpeg, jq; prints the coordinate
+nak serve --port 10547 --events $F/syn.jsonl </dev/null &
+python3 -I scripts/verify/cors-serve.py $F/media &          # :8199, with CORS (captions need it)
+mkdir -p $F/data; R='["ws://localhost:10547"]'
+echo "{\"general\":$R,\"fetch\":$R,\"publish\":[],\"search\":[],\"search_kinds\":{},\"seed_version\":2}" > $F/data/relays.json
+./target/debug/tendrl-engine --data-dir $F/data --port 3131 &
+A=localhost:3131/api/v1; P=$(cat $F/pub)
+curl -s -XPOST $A/network/mode -H 'content-type: application/json' -d '{"mode":"auto"}'
+curl -s -XPOST $A/ingest -H 'content-type: application/x-ndjson' --data-binary @<(grep Synthetic $F/syn.jsonl)
+curl -s -XPOST $A/publications/$P/course/backfill           # one operation, every level
+curl -s "$A/attached?coord=30040:$P:course" | jq '[.contents[]|[.kind,.total,.missing]]'
+chromium --headless=new --remote-debugging-port=9333 --user-data-dir=$F/chrome --autoplay-policy=no-user-gesture-required about:blank &
+node scripts/verify/any-kind.mjs --coord 30040:$P:course    # 18 checks
+#+end_src

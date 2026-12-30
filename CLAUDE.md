@@ -356,6 +356,22 @@ sections and embeds new events on a 60-second interval when embeddings are enabl
   an event. API: `GET/POST /api/v1/history`, `POST /history/remove`
   (`coord:"*"` clears). Web: `history.svelte.ts` (debounced reads,
   throttled listens, optimistic mirror), reader resume, feed *history* tab.
+- **`contents.rs`**: what a publication *contains*, found by walking it, never
+  by asking for expected kinds. `child_refs` = an index's children in tag
+  order: `a` tags of any replaceable / addressable kind + unmarked `e` tags
+  (a kind-21 video, a poll). `walk` / `bucket` count per kind, missing ones
+  included (`Attached.contents` → the event menu's "in this publication"
+  chips); `EventCard` is how a leaf that is not prose travels
+  (`PubLoadEvent::Leaf.card`, `content: null`; web `EventCard.svelte` plays
+  NIP-71 video, nothing loads before play). An `e` child has no coordinate:
+  its `addr` is a **slot** (kind 0, id as `d_tag`; `isSlotAddr`) — never cite,
+  pin or import it. `is_leaf_kind` = listed content, `is_zettel_kind` = prose
+  (narration, composer). Backfill walks and fetches in rounds until nothing
+  new turns up, under one confirm.
+- **Links**: `nostrdown::bracket_links` reads NIP-21 `[label](nostr:…)` in any
+  document and NIP-54 `[topic][]` in a 30818. A web link always asks before
+  leaving the app (`link-gate.svelte.ts` + `LinkConfirmModal`, a document-level
+  click capture) — use `askOpenLink`, never `window.open`.
 - **`attached.rs`**: what hangs off a document — NIP-22 comments, NIP-84
   highlights, kind-32176 narration indexes and leaves, the containing
   30040, an index's own sections in TOC order — bucketed per target

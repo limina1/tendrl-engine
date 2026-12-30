@@ -6,6 +6,23 @@ Log defects here as they're found mid-task, then fix on a dedicated =bugs=
 branch (via worktree) and merge back to the integration branch — don't fold
 unrelated bug fixes into feature/cleanup commits. Tick =FIXED= with the commit.
 
+* OPEN — an event with a tag value of exactly =kind= is never stored (nostrdb)
+:PROPERTIES:
+:found: 2026-12-30 (the glossary page "Kind" of a course: 30818, =["d","kind"]= first, then =["title","Kind"]=)
+:END:
+
+** Symptom
+The relay serves the event, the fetch counts it, and it is never in the
+store: the section stays "Section not found". No error is logged.
+
+** Cause
+Upstream, in the pinned =nostrdb= C parser: seen when a tag's last value is
+=kind= and another tag follows. The note parser appears to take the string
+for the event's own =kind= key and reject the note when a number does not
+follow. =["title","Kind"]=, or =kind= in the last tag, stores fine.
+Repro: =nak event -k 30818 -t title=kind -d zz=, ingest, read by id → null.
+Fix belongs upstream (or in a patched pin).
+
 * OPEN — reader section badge says "remote" for a locally signed section
 :PROPERTIES:
 :found: 2026-11-20 (EPUB import verify: a book signed in Local mode; feed + event menu say local)

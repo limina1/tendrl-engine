@@ -52,9 +52,13 @@ pub struct Attached {
     /// 30040 indexes containing a section / narrated by a recording. Empty
     /// when the target is itself the index (the publication row covers it).
     pub index: Vec<Value>,
-    /// An index's own children — sections and nested indexes — in TOC
-    /// order (newest local version each; children not local are skipped).
+    /// An index's own children — of any kind — in TOC order (newest local
+    /// version each; children not local are skipped).
     pub sections: Vec<Value>,
+    /// Everything in `publication` (or in the target, when it is an index),
+    /// found by walking the tree: one bucket per kind, in reading order.
+    /// Counts what is listed but not local too.
+    pub contents: Vec<crate::contents::KindBucket>,
     /// Relays the provenance round asked (empty = none known / not run).
     pub provenance: Vec<String>,
     pub fetched_from: Vec<String>,
@@ -232,7 +236,7 @@ pub fn classify(shape: &TargetShape, events: Vec<Value>) -> Attached {
                     out.sections.push(ev);
                 }
             }
-            KIND_PUBLICATION_SECTION => {
+            _ => {
                 if shape.kind == KIND_PUBLICATION_INDEX
                     && coord_of(&ev)
                         .as_deref()
@@ -242,7 +246,6 @@ pub fn classify(shape: &TargetShape, events: Vec<Value>) -> Attached {
                     out.sections.push(ev);
                 }
             }
-            _ => {}
         }
     }
     // Children in the index's own order, not newest-first.
@@ -356,9 +359,14 @@ impl<'a> AttachedEngine<'a> {
 
     /// Indexes listing `coord` among their children (newest per coordinate).
     async fn containing(&self, coord: &str) -> Result<Vec<Value>> {
+        self.containing_by("#a", coord).await
+    }
+
+    /// Indexes with `value` in tag `tag` — `#e` for an event listed by id.
+    async fn containing_by(&self, tag: &str, value: &str) -> Result<Vec<Value>> {
         let evs = self
             .local(vec![
-                json!({"kinds": [KIND_PUBLICATION_INDEX], "#a": [coord], "limit": 20}),
+                json!({"kinds": [KIND_PUBLICATION_INDEX], tag: [value], "limit": 20}),
             ])
             .await?;
         Ok(dedup_newest(evs))
@@ -447,10 +455,52 @@ impl<'a> AttachedEngine<'a> {
                         // row — the menu shows it with its publisher/date.
                         publication = Some(target.clone());
                     }
+                } else if let Some(id) = target.get("id").and_then(Value::as_str) {
+                    // A regular event (a video, a poll) an index lists by id.
+                    let parents: Vec<Value> = self
+                        .containing_by("#e", id)
+                        .await?
+                        .into_iter()
+                        .filter(|p| {
+                            crate::contents::child_refs(p).iter().any(
+                                |c| matches!(c, crate::contents::ChildRef::Event { id: i, .. } if i == id),
+                            )
+                        })
+                        .collect();
+                    shape.publications = parents.iter().filter_map(coord_of).collect();
+                    publication = parents.into_iter().next();
                 }
             }
         }
         Ok((shape, publication))
+    }
+
+    /// Fetch what the tree under `root` lists and is not local, from relays
+    /// the user already approved, until a round brings nothing new.
+    async fn fetch_tree(&self, root: &Value, relays: &[String]) -> Result<()> {
+        let contents = crate::contents::ContentsEngine::new(self.engine);
+        let mut asked = std::collections::HashSet::new();
+        for _ in 0..crate::contents::WALK_DEPTH {
+            let mut nodes = contents.walk(root, crate::contents::WALK_DEPTH).await;
+            nodes.retain(|n| n.event.is_none() && !asked.contains(&n.child));
+            if nodes.is_empty() {
+                break;
+            }
+            asked.extend(nodes.iter().map(|n| n.child.clone()));
+            let got = self
+                .engine
+                .get_events_with_options(
+                    crate::contents::missing_filters(&nodes),
+                    FetchPolicy::FetchAlways,
+                    Some(relays),
+                    true,
+                )
+                .await?;
+            if got.events.is_empty() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Everything attached to the event at `coord` / `id`.
@@ -556,6 +606,11 @@ impl<'a> AttachedEngine<'a> {
                             Ok(r) => op.complete(r.events.len()),
                             Err(e) => op.fail(e.to_string()),
                         }
+                        // The tree below, level by level: an index says what
+                        // it lists only once it is here. Same approval.
+                        if let Some(root) = &publication {
+                            self.fetch_tree(root, &chosen).await?;
+                        }
                         fetched_from = chosen;
                     }
                 }
@@ -576,6 +631,12 @@ impl<'a> AttachedEngine<'a> {
             Some(c) => self.newest_at(&c).await?.or(publication),
             None => publication,
         };
+        if let Some(p) = out.publication.as_ref().filter(|p| kind_of(p) == KIND_PUBLICATION_INDEX) {
+            let nodes = crate::contents::ContentsEngine::new(self.engine)
+                .walk(p, crate::contents::WALK_DEPTH)
+                .await;
+            out.contents = crate::contents::bucket(nodes);
+        }
         out.provenance = provenance;
         out.fetched_from = fetched_from;
         Ok(out)

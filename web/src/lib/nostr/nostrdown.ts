@@ -14,6 +14,13 @@ import type { HighlightSpan, Highlighter } from '$lib/discussions/highlights';
 /** A `{{ }}` reference after engine resolution. `start`/`end` are UTF-16
  *  code-unit offsets into the section text spanning the whole token, so the
  *  renderer can replace `content.slice(start, end)` wholesale. */
+/** Whether text can hold a reference the engine resolves — a cheap gate
+ *  before a resolve round trip, never the parse itself: nostrdown tokens,
+ *  `nostr:` links (NIP-21) and NIP-54's `[topic][]`. */
+export function mayHaveRefs(text: string): boolean {
+	return /\{\{|\[\[|\]\[|nostr:/i.test(text);
+}
+
 export interface ResolvedRef {
 	kind: 'ref' | 'wiki' | 'embed' | 'quote' | 'mention' | 'slot';
 	start: number;

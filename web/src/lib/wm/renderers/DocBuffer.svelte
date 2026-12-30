@@ -21,7 +21,7 @@
 	import RichContent from '$lib/components/RichContent.svelte';
 	import { readingVars } from '$lib/theme/reading.svelte';
 	import ReadingControls from '$lib/components/ReadingControls.svelte';
-	import type { ResolvedRef, ParsedToken } from '$lib/nostr/nostrdown';
+	import { mayHaveRefs, type ResolvedRef, type ParsedToken } from '$lib/nostr/nostrdown';
 	import { shouldNetworkFetch } from '$lib/nostr/fetch-dedupe';
 	import { registerResolveView } from '$lib/nostr/resolve-status.svelte';
 	import { decideFor, ensureLoaded, spansFor } from '$lib/layers/use.svelte';
@@ -163,7 +163,7 @@
 		const text = body;
 		const coord = addrStr;
 		const author = authorPubkey;
-		if (!text || !(text.includes('{{') || text.includes('[['))) {
+		if (!text || !mayHaveRefs(text)) {
 			docRefs = [];
 			docTokens = [];
 			docBackfilling = false;

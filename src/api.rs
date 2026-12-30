@@ -2398,9 +2398,7 @@ pub async fn relay_list_diff_handler(
 #[derive(Debug, Deserialize)]
 pub struct BackfillQuery {
     /// How many tree levels to walk when collecting missing children.
-    /// Defaults to the same DEFAULT_PUBLICATION_DEPTH used by
-    /// get_publication_handler so the backfill horizon matches what
-    /// the reader displays.
+    /// Defaults to the whole tree (`contents::WALK_DEPTH`).
     pub depth: Option<usize>,
 }
 
@@ -2417,7 +2415,7 @@ pub async fn backfill_publication_handler(
 
     let depth = query
         .depth
-        .unwrap_or(DEFAULT_PUBLICATION_DEPTH)
+        .unwrap_or(crate::contents::WALK_DEPTH)
         .min(MAX_PUBLICATION_DEPTH);
     let addr = NAddr::new(KIND_PUBLICATION_INDEX, &params.pubkey, &params.d_tag);
     let pub_engine = PublicationEngine::new(&engine);

@@ -139,9 +139,9 @@ impl Default for InventoryOptions {
 /// discovery so a sparsely-populated one is never missed. Keep in sync
 /// with the match below — `well_known_kinds_all_have_labels` enforces it.
 pub const WELL_KNOWN_KINDS: &[u32] = &[
-    0, 1, 3, 4, 5, 6, 7, 9, 16, 20, 777, 1040, 1063, 1111, 1222, 1244, 1617, 1618, 1619, 1621,
+    0, 1, 3, 4, 5, 6, 7, 9, 11, 16, 20, 21, 22, 777, 1040, 1063, 1068, 1111, 1337, 1222, 1244, 1617, 1618, 1619, 1621,
     1630, 1631, 1632, 1633, 9021, 9735, 9802, 10000, 10002, 10003, 10006, 10007, 30000, 30002,
-    30023, 30040, 30041, 30045, 30078, 30617, 30618, 30817, 30818, 31234, 36787, 39701,
+    30023, 30040, 30041, 30045, 30078, 30617, 30618, 30817, 30818, 31234, 34235, 34236, 36787, 39701,
 ];
 
 /// Human label for a kind, where one is well established.
@@ -159,14 +159,19 @@ pub fn kind_label(kind: u32) -> Option<&'static str> {
         6 => "repost",
         7 => "reaction",
         9 => "chat message",
+        11 => "thread",
         16 => "generic repost",
         20 => "picture",
+        21 => "video",
+        22 => "short video",
         777 => "spell",
         1063 => "file metadata",
+        1068 => "poll",
         1111 => "comment",
         1222 => "voice message",
         1244 => "voice reply",
         1040 => "OpenTimestamps",
+        1337 => "code snippet",
         1617 => "git patch",
         1618 => "git pull request",
         1619 => "git PR update",
@@ -195,6 +200,8 @@ pub fn kind_label(kind: u32) -> Option<&'static str> {
         30817 => "wiki redirect",
         30818 => "wiki article",
         31234 => "draft",
+        34235 => "video",
+        34236 => "short video",
         36787 => "music track",
         39701 => "web bookmark",
         _ => return None,

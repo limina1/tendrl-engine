@@ -1580,7 +1580,8 @@ pub fn flatten_tree(pub_: &Publication, depth: usize, cap: usize, out: &mut Vec<
         })
         .unwrap_or_default();
     let mut by_coord: HashMap<String, (bool, usize)> = HashMap::new();
-    for (i, s) in pub_.sections.iter().enumerate() {
+    // Prose only: a video or an app listed between chapters is not read aloud.
+    for (i, s) in pub_.sections.iter().enumerate().filter(|(_, s)| crate::publication::is_zettel_kind(s.addr.kind)) {
         by_coord.insert(s.addr.to_a_tag(), (false, i));
     }
     for (i, n) in pub_.nested.iter().enumerate() {

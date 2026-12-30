@@ -2754,12 +2754,17 @@ impl Engine {
         override_relays: Option<&[String]>,
         mode_confirm: bool,
     ) -> Result<Option<Value>> {
-        let filters = vec![json!({
-            "kinds": [kind],
-            "authors": [pubkey],
-            "#d": [d_tag],
-            "limit": 1
-        })];
+        // A plain replaceable kind carries no `d` to match.
+        let filters = if d_tag.is_empty() && (10_000..20_000).contains(&kind) {
+            vec![json!({"kinds": [kind], "authors": [pubkey], "limit": 1})]
+        } else {
+            vec![json!({
+                "kinds": [kind],
+                "authors": [pubkey],
+                "#d": [d_tag],
+                "limit": 1
+            })]
+        };
         // No override → `get_events` composes the set from the filter's
         // kind (read relays + the search relays serving it). An explicit
         // override wins (the caller said where — a `relay:` token or an

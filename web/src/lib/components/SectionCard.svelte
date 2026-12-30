@@ -1,13 +1,14 @@
 <script lang="ts">
-	import type { LazySection, SectionStatus } from '$lib/types';
+	import { isSlotAddr, type LazySection, type SectionStatus } from '$lib/types';
 	import * as api from '$lib/api';
 	import { type Highlight, type HighlightSpan } from '$lib/discussions/highlights';
-	import type { ResolvedRef, ParsedToken } from '$lib/nostr/nostrdown';
+	import { mayHaveRefs, type ResolvedRef, type ParsedToken } from '$lib/nostr/nostrdown';
 	import type { ResolutionTracker } from '$lib/nostr/resolution-progress.svelte';
 	import { getAppState } from '$lib/state.svelte';
 	import { registerResolveView } from '$lib/nostr/resolve-status.svelte';
 	import RichContent from './RichContent.svelte';
 	import EventLinks from './EventLinks.svelte';
+	import EventCard from './EventCard.svelte';
 	import { decideFor, ensureLoaded, spansFor, type LayerPick } from '$lib/layers/use.svelte';
 	import NarrationStrip from './NarrationStrip.svelte';
 
@@ -159,7 +160,7 @@
 	});
 	$effect(() => {
 		const text = displayContent;
-		if (!text || preview || !(text.includes('{{') || text.includes('[['))) {
+		if (!text || preview || !mayHaveRefs(text)) {
 			nostrdownRefs = [];
 			nostrdownTokens = [];
 			nostrdownBackfilling = false;
@@ -215,7 +216,7 @@
 	onkeydown={onclick ? (e) => { if (e.key === 'Enter' || e.key === ' ') onclick?.(); } : undefined}
 	role={onclick ? 'button' : undefined}
 	tabindex={onclick ? 0 : undefined}
-	data-section-addr={section.addr ? `${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}` : undefined}
+	data-section-addr={section.addr && !isSlotAddr(section.addr) ? `${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}` : undefined}
 >
 	<h3 class="section-title">
 		{#if index !== undefined}<span class="section-index">{index}.</span>{/if}
@@ -236,7 +237,7 @@
 			>⋮</button>
 		{/if}
 	</h3>
-	{#if sectionCoord && !preview && status === 'loaded'}
+	{#if sectionCoord && !preview && !section.card && status === 'loaded'}
 		<NarrationStrip
 			coord={sectionCoord}
 			title={section.title ?? `Section ${(section.position ?? 0) + 1}`}
@@ -245,7 +246,10 @@
 			{onopenrecordings}
 		/>
 	{/if}
-	{#if status === 'loaded' && displayContent}
+	{#if status === 'loaded' && section.card && !preview}
+		<EventCard card={section.card} title={section.title} onmenu={onviewjson ? () => onviewjson?.(section) : undefined} />
+		<EventLinks links={section.links ?? []} />
+	{:else if status === 'loaded' && displayContent}
 		<RichContent
 			content={displayContent}
 			styles={spansFor(layerDecision.layerId, displayContent)}

@@ -4414,6 +4414,16 @@ export interface AttachedEvent {
 	relays?: string[];
 }
 
+/** What a publication contains of one kind, found by walking its tree. */
+export interface KindBucket {
+	/** null: listed by event id and not local, so its kind is unknown. */
+	kind: number | null;
+	name: string | null;
+	total: number;
+	missing: number;
+	events: AttachedEvent[];
+}
+
 export interface AttachedResponse {
 	target: AttachedEvent | null;
 	target_coord?: string | null;
@@ -4430,6 +4440,8 @@ export interface AttachedResponse {
 	index: AttachedEvent[];
 	/** An index's own children (sections, nested indexes) in TOC order. */
 	sections: AttachedEvent[];
+	/** The whole tree of `publication`, one bucket per kind, reading order. */
+	contents?: KindBucket[];
 	provenance: string[];
 	fetched_from: string[];
 }

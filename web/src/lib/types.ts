@@ -227,6 +227,11 @@ export type PubLoadEvent =
 			 *  `anchor:id[]`) with UTF-8 byte offsets — for following a
 			 *  `<<id>>` across sections. Empty unless the format is AsciiDoc. */
 			anchors?: { id: string; start: number }[];
+			/** The event shown — how to reach a leaf an index lists by `e` tag,
+			 *  whose `addr` is only a slot (kind 0, the id as `d_tag`). */
+			event_id?: string | null;
+			/** Set when the leaf is not prose; `content` is then null. */
+			card?: EventCard | null;
 	  }
 	| { type: 'error'; addr: NAddr; depth: number; message: string }
 	| { type: 'done'; total: number };
@@ -266,6 +271,9 @@ export interface LazySection {
 	/** Outward web links (the event's http(s) `r` tags), rendered as a
 	 *  link row under the section. */
 	links?: string[];
+	event_id?: string | null;
+	/** A video, picture, poll or unknown kind — rendered by EventCard. */
+	card?: EventCard | null;
 	/** Explicit AsciiDoc anchors in `content` (UTF-8 byte offsets), from the
 	 *  leaf stream event — how a `<<id>>` finds its section. */
 	anchors?: { id: string; start: number }[];
@@ -279,6 +287,33 @@ export interface LazySection {
 	effective_format?: string | null;
 	format_source?: 'own' | 'kind' | 'inherited' | 'none';
 }
+
+/** What the reader shows for a leaf that is not prose (`contents.rs`). */
+export interface EventCard {
+	kind: number;
+	kind_name: string | null;
+	text: string | null;
+	media: {
+		role: 'video' | 'audio' | 'image';
+		/** Primary address first, then fallbacks. */
+		urls: string[];
+		mime: string | null;
+		poster: string | null;
+		alt: string | null;
+		dim: string | null;
+		duration: number | null;
+	}[];
+	tracks: { url: string; kind: string; lang: string | null }[];
+	options: string[];
+}
+
+/** Kind 0 is the slot of an event an index lists by id (`e` tag): it has no
+ *  coordinate, so nothing may cite, pin or import it by `addr`. */
+export const isSlotAddr = (a: { kind: number } | null | undefined): boolean => a?.kind === 0;
+
+/** Kinds whose content is text the reader renders and the composer edits. */
+export const isProseKind = (kind: number): boolean =>
+	kind === 30041 || kind === 30023 || kind === 30818 || kind === 30817;
 
 export interface SectionMeta {
 	addr: NAddr;

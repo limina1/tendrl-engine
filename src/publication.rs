@@ -102,12 +102,24 @@ fn leaf_pub_event(
     inherited: Option<&FormatInherit>,
 ) -> PubLoadEvent {
     let leaf_kind = leaf.get("kind").and_then(|k| k.as_u64()).unwrap_or(addr.kind);
-    let (format, effective_format, format_source, format_from) = format_fields(
-        crate::mimetype::from_event(leaf),
-        crate::mimetype::for_kind(leaf_kind),
-        inherited,
-    );
-    let content = leaf.get("content").and_then(|v| v.as_str()).map(String::from);
+    // A leaf that is not prose travels as a card; its raw content is not
+    // text to render, highlight or resolve references in.
+    let card = (!is_zettel_kind(leaf_kind)).then(|| crate::contents::card_of(leaf));
+    let (format, effective_format, format_source, format_from) = if card.is_some() {
+        format_fields(None, Some(crate::mimetype::PLAIN), None)
+    } else {
+        format_fields(
+            crate::mimetype::from_event(leaf),
+            crate::mimetype::for_kind(leaf_kind),
+            inherited,
+        )
+    };
+    let content = leaf
+        .get("content")
+        .and_then(|v| v.as_str())
+        .filter(|_| card.is_none())
+        .map(String::from);
+    let event_id = leaf.get("id").and_then(|v| v.as_str()).map(String::from);
     let title = leaf.get("tags").and_then(|v| v.as_array()).and_then(|tags| {
         tags.iter().find_map(|t| {
             let t = t.as_array()?;
@@ -128,6 +140,17 @@ fn leaf_pub_event(
         .and_then(|v| v.as_str())
         .map(|s| !s.is_empty() && !s.chars().all(|c| c == '0'))
         .unwrap_or(false);
+    // A poll or a note has no title; its first words name it in the TOC.
+    let title = title.or_else(|| {
+        let c = card.as_ref()?;
+        let words = c.text.as_deref().or(c.kind_name.as_deref())?;
+        let line = words.lines().next().unwrap_or(words);
+        Some(if line.chars().count() > 80 {
+            line.chars().take(79).chain(['…']).collect()
+        } else {
+            line.to_string()
+        })
+    });
     let links = event_web_links(leaf);
     let anchors = match (effective_format.as_deref(), content.as_deref()) {
         (Some(crate::mimetype::ASCIIDOC), Some(text)) => {
@@ -148,6 +171,8 @@ fn leaf_pub_event(
         format_source,
         format_from,
         anchors,
+        event_id,
+        card,
     }
 }
 
@@ -172,7 +197,7 @@ pub fn event_web_links(event: &Value) -> Vec<String> {
     out
 }
 
-fn addr_filters(addrs: &[NAddr]) -> Vec<Value> {
+pub(crate) fn addr_filters(addrs: &[NAddr]) -> Vec<Value> {
     use std::collections::HashMap;
     let mut grouped: HashMap<(String, u64), Vec<String>> = HashMap::new();
     for addr in addrs {
@@ -183,6 +208,11 @@ fn addr_filters(addrs: &[NAddr]) -> Vec<Value> {
     }
     let mut filters = Vec::new();
     for ((pubkey, kind), d_tags) in grouped {
+        // A plain replaceable kind has no `d`: author + kind is the address.
+        if (10_000..20_000).contains(&kind) {
+            filters.push(serde_json::json!({"kinds": [kind], "authors": [pubkey], "limit": 2}));
+            continue;
+        }
         for chunk in d_tags.chunks(50) {
             filters.push(serde_json::json!({
                 "kinds": [kind],
@@ -206,7 +236,8 @@ pub fn mint_d_tag() -> String {
 }
 
 /// Kinds an NKBIP-01 index (30040) may reference as a *content leaf* — a
-/// readable terminal node, as opposed to a nested 30040 index. 30041 is the
+/// readable terminal node, as opposed to a nested 30040 index or a leaf that
+/// is not prose (a video, an app — see [`is_leaf_kind`]). 30041 is the
 /// canonical publication section; 30023 (NIP-23 long-form) and 30818/30817
 /// (NKBIP-02 wiki) are addressable content events an index can curate
 /// directly as "zettels". Extend here to admit more leaf kinds.
@@ -217,10 +248,19 @@ pub const ZETTEL_KINDS: &[u64] = &[
     30817,                    // NKBIP-02 wiki (alt)
 ];
 
-/// Whether `kind` is a content leaf an index may reference (vs. a nested
-/// 30040 index, or a non-publication kind that should be ignored).
+/// Whether `kind` is *prose* an index lists — text the reader renders,
+/// narration reads aloud and the composer edits.
 pub fn is_zettel_kind(kind: u64) -> bool {
     ZETTEL_KINDS.contains(&kind)
+}
+
+/// Whether an index's `a` tag to `kind` is content: any replaceable or
+/// addressable kind except a nested 30040. What an index lists is its
+/// author's call — a kind tendrl can't render is shown as a card
+/// ([`crate::contents::EventCard`]), never dropped.
+pub fn is_leaf_kind(kind: u64) -> bool {
+    kind != KIND_PUBLICATION_INDEX
+        && ((10_000..20_000).contains(&kind) || (30_000..40_000).contains(&kind))
 }
 
 /// Address identifier for replaceable events (kind:pubkey:d-tag)
@@ -492,9 +532,9 @@ impl Publication {
         let mut sec_pos = 0;
 
         for a in section_addrs {
-            // Any zettel kind (30041 + long-form/wiki) is a content leaf;
-            // 30040 is a nested index; everything else is dropped.
-            if is_zettel_kind(a.kind) {
+            // Any other addressable kind is a content leaf; 30040 is a
+            // nested index; a coordinate of a regular kind is malformed.
+            if is_leaf_kind(a.kind) {
                 order.push(ChildSlot::Section(sections.len()));
                 sections.push(Section {
                     addr: a,
@@ -1091,6 +1131,13 @@ pub enum PubLoadEvent {
         /// format is AsciiDoc.
         #[serde(default)]
         anchors: Vec<crate::epub_import::anchors::Anchor>,
+        /// The event shown — the only way to reach a leaf listed by an `e`
+        /// tag, whose `addr` is a slot, not a coordinate
+        /// ([`crate::contents::slot_addr`]).
+        event_id: Option<String>,
+        /// Set when the leaf is not prose: a video, picture, poll, or a kind
+        /// tendrl has no renderer for. `content` is then `None`.
+        card: Option<crate::contents::EventCard>,
     },
     /// A node (index or leaf) failed to resolve. Counted toward `N` so the
     /// client's `i/N` still terminates cleanly.
@@ -1322,6 +1369,25 @@ impl<'a> PublicationEngine<'a> {
         }
     }
 
+    /// One REQ per planned relay for arbitrary filters, no early exit.
+    async fn fetch_filters_batched(&self, filters: &[Value], trigger: crate::network::FetchTrigger) {
+        use futures::stream::StreamExt;
+        let plan = self.engine.plan_resolve_fetch(filters, &self.engine.relays());
+        futures::stream::iter(plan)
+            .map(|(relay_url, relay_filters)| {
+                let trigger = trigger.clone();
+                async move {
+                    let _ = self
+                        .engine
+                        .tracked_fetch_with_options(&relay_url, &relay_filters, trigger, false)
+                        .await;
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_SECTION_LOADS)
+            .collect::<Vec<()>>()
+            .await;
+    }
+
     /// Which of `addrs` are still absent locally — one batched LocalOnly
     /// query over the same chunked filters, not a point query per address.
     async fn missing_addrs_local(&self, addrs: &[NAddr]) -> Vec<NAddr> {
@@ -1426,115 +1492,60 @@ impl<'a> PublicationEngine<'a> {
         .await
     }
 
-    /// Backfill missing 30041 sections + nested 30040 indexes for a
-    /// publication tree from relays, all wrapped in ONE
-    /// begin_fetch_operation so confirm mode pops a single modal
-    /// listing what's about to be fetched instead of one modal per
-    /// section. `max_depth` controls how many tree levels to walk
-    /// when collecting unresolved children.
+    /// Fetch everything a publication lists that is not local — whatever its
+    /// kind, however deep — under ONE operation, so Confirm mode asks once.
     ///
-    /// Flow:
-    ///   1. Load the publication tree LOCAL-ONLY.
-    ///   2. Walk to depth N collecting missing section (kind 30041)
-    ///      and index (kind 30040) addresses.
-    ///   3. If everything is already cached → return (0, 0) early.
-    ///   4. Otherwise: build per-author multi-filter REQ, route through
-    ///      begin_fetch_operation_with_summary, fetch from relays,
-    ///      report (requested, fetched) counts.
+    /// An index only says what it lists once it is here, so this runs in
+    /// rounds: walk the local tree, fetch what is missing, walk again, until
+    /// nothing new turns up. The confirm modal shows the first round's
+    /// filters; later rounds ask the same approved relays.
+    ///
+    /// Relays: read relays (+ search relays by kind) ∪ the publication's own
+    /// provenance. Returns `(requested, fetched)`.
     pub async fn backfill_publication_sections(
         &self,
         addr: &NAddr,
         max_depth: usize,
     ) -> Result<(usize, usize)> {
         use serde_json::json;
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashSet;
 
-        // 1. Walk the local tree to discover what we need.
-        let local = self
-            .load_publication_tree(addr, max_depth, FetchPolicy::LocalOnly)
-            .await?;
+        let contents = crate::contents::ContentsEngine::new(self.engine);
+        // The root itself may be what is missing (a coordinate opened from a
+        // link): get it first, as before, through the ordinary loader.
+        let root = self
+            .engine
+            .get_addressable(addr.kind, &addr.pubkey, &addr.d_tag, FetchPolicy::LocalOnly)
+            .await?
+            .ok_or_else(|| {
+                EngineError::Database(format!("Publication index not found: {}", addr.to_a_tag()))
+            })?;
+        let mut nodes = contents.walk(&root, max_depth + 1).await;
+        let total_needed = nodes.iter().filter(|n| n.event.is_none()).count();
+        let mut filters = crate::contents::missing_filters(&nodes);
 
-        // 2. Collect addresses that aren't yet loaded.
-        //    Sections (30041 leaves) and nested indexes (30040 stubs
-        //    whose `nested` is empty or unloaded).
-        let mut needed: HashMap<String, HashSet<(u64, String)>> = HashMap::new();
-        fn walk(pub_: &Publication, into: &mut HashMap<String, HashSet<(u64, String)>>) {
-            for section in &pub_.sections {
-                if !section.event.is_loaded() {
-                    into.entry(section.addr.pubkey.clone())
-                        .or_default()
-                        .insert((section.addr.kind, section.addr.d_tag.clone()));
+        // Every distinct author in the tree, so names don't render blank.
+        // Only profiles still missing locally are fetched.
+        let mut tree_authors: HashSet<String> = HashSet::from([addr.pubkey.clone()]);
+        for n in &nodes {
+            match &n.child {
+                crate::contents::ChildRef::Addr(a) => tree_authors.insert(a.pubkey.clone()),
+                crate::contents::ChildRef::Event { pubkey, .. } if !pubkey.is_empty() => {
+                    tree_authors.insert(pubkey.clone())
                 }
-            }
-            for nested in &pub_.nested {
-                // A nested stub is "missing" if its own sections list
-                // didn't get filled in (i.e. its 30040 didn't ingest).
-                if nested.sections.is_empty() && nested.nested.is_empty() {
-                    into.entry(nested.addr.pubkey.clone())
-                        .or_default()
-                        .insert((nested.addr.kind, nested.addr.d_tag.clone()));
-                }
-                walk(nested, into);
-            }
+                _ => false,
+            };
         }
-        walk(&local, &mut needed);
-
-        // Collect every distinct author in the tree (root + nested index
-        // authors + section authors) so the same intent that backfills
-        // missing content also backfills the kind-0 profiles those events
-        // reference — otherwise author names render blank. Only profiles
-        // still missing locally are fetched.
-        fn collect_authors(pub_: &Publication, into: &mut HashSet<String>) {
-            into.insert(pub_.addr.pubkey.clone());
-            for section in &pub_.sections {
-                into.insert(section.addr.pubkey.clone());
-            }
-            for nested in &pub_.nested {
-                collect_authors(nested, into);
-            }
-        }
-        let mut tree_authors: HashSet<String> = HashSet::new();
-        collect_authors(&local, &mut tree_authors);
-        // One query for the whole author set — a deep tree used to take
-        // the process-wide nostrdb lock once per author here.
         let tree_authors: Vec<String> = tree_authors.into_iter().collect();
         let missing_profiles: Vec<String> =
             crate::query::profiles_missing(self.engine.ndb(), &tree_authors);
 
-        let total_needed: usize = needed.values().map(|s| s.len()).sum();
-        // Nothing to do only when there are neither missing sections nor
-        // missing profiles — a fully-loaded tree whose authors still lack
-        // kind-0 metadata must still fetch the profiles.
         if total_needed == 0 && missing_profiles.is_empty() {
             return Ok((0, 0));
         }
 
-        // 3. Build a multi-filter REQ — one filter per (author, kind)
-        //    group. Filters in one REQ are ORed, so a single
-        //    subscription brings down everything missing.
-        let mut filters: Vec<serde_json::Value> = Vec::new();
-        for (pubkey, set) in &needed {
-            // Group by kind so we don't fan out an absurd number of
-            // filters when one author has both 30040s and 30041s.
-            let mut by_kind: HashMap<u64, Vec<String>> = HashMap::new();
-            for (kind, d_tag) in set {
-                by_kind.entry(*kind).or_default().push(d_tag.clone());
-            }
-            for (kind, d_tags) in by_kind {
-                for chunk in d_tags.chunks(50) {
-                    filters.push(json!({
-                        "kinds": [kind],
-                        "authors": [pubkey],
-                        "#d": chunk,
-                        "limit": chunk.len() * 2,
-                    }));
-                }
-            }
-        }
-
-        // Piggyback the kind-0 profiles for the tree's authors into the
-        // same REQ so they ride one confirm intent — no separate modal,
-        // and identical behavior in Auto and Confirm.
+        // Piggyback the kind-0 profiles into the same REQ so they ride one
+        // confirm intent.
         if !missing_profiles.is_empty() {
             filters.push(json!({
                 "kinds": [0],
@@ -1547,7 +1558,10 @@ impl<'a> PublicationEngine<'a> {
         //    confirm modal shows the DSL + filter list + composition.
         //    Every filter goes to the read relays; each also goes to the
         //    search relays serving its kind.
-        let read_relays = self.engine.relays();
+        let read_relays = crate::engine::union_relays(
+            self.engine.relays(),
+            &self.engine.provenance_for(&addr.to_a_tag()),
+        );
         let plan = self.engine.plan_resolve_fetch(&filters, &read_relays);
         let relays: Vec<String> = plan.iter().map(|(r, _)| r.clone()).collect();
         let summary = crate::network::RequestSummary {
@@ -1590,8 +1604,8 @@ impl<'a> PublicationEngine<'a> {
             .begin_fetch_operation_with_summary(
                 crate::network::FetchPattern::Publication,
                 label,
-                Vec::new(),
-                relays,
+                vec!["then whatever the indexes found list in turn, from the same relays".into()],
+                relays.clone(),
                 Some(summary),
             )
             .await
@@ -1608,19 +1622,29 @@ impl<'a> PublicationEngine<'a> {
         //    that overwrote each other anyway. Each relay ingests into
         //    nostrdb as it streams; we just count totals for the response.
         use futures::stream::StreamExt;
-        let filters_ref = &filters;
-        let plan_ref = &plan;
         let op_ref = &op;
-        let total_fetched: usize = futures::stream::iter(chosen.iter().cloned())
+        let first_plan = &relays;
+        let mut plan = plan;
+        let mut requested = total_needed;
+        let mut total_fetched = 0usize;
+        // What each round asked for; a node asked once and not served is not
+        // asked again.
+        let mut asked: HashSet<crate::contents::ChildRef> = HashSet::new();
+        for _ in 0..=max_depth {
+            asked.extend(nodes.iter().filter(|n| n.event.is_none()).map(|n| n.child.clone()));
+            let filters_ref = &filters;
+            let plan_ref = &plan;
+            let got: usize = futures::stream::iter(chosen.iter().cloned())
             .map(|relay_url| async move {
                 // Each relay gets the filters planned for it. A relay the
                 // user *added* in the confirm modal isn't in the plan —
-                // they asked for it explicitly, so it gets everything.
-                let for_relay = plan_ref
-                    .iter()
-                    .find(|(r, _)| r == &relay_url)
-                    .map(|(_, fs)| fs.as_slice())
-                    .unwrap_or(filters_ref.as_slice());
+                // they asked for it explicitly, so it gets everything. One
+                // planned in round one but not now serves none of these kinds.
+                let for_relay = match plan_ref.iter().find(|(r, _)| r == &relay_url) {
+                    Some((_, fs)) => fs.as_slice(),
+                    None if first_plan.contains(&relay_url) => return 0,
+                    None => filters_ref.as_slice(),
+                };
                 op_ref.relay_status(
                     relay_url.clone(),
                     crate::network::Phase::Read,
@@ -1659,9 +1683,22 @@ impl<'a> PublicationEngine<'a> {
             .buffer_unordered(8)
             .fold(0usize, |acc, n| async move { acc + n })
             .await;
+            total_fetched += got;
+            if got == 0 {
+                break;
+            }
+            nodes = contents.walk(&root, max_depth + 1).await;
+            nodes.retain(|n| n.event.is_none() && !asked.contains(&n.child));
+            if nodes.is_empty() {
+                break;
+            }
+            requested += nodes.len();
+            filters = crate::contents::missing_filters(&nodes);
+            plan = self.engine.plan_resolve_fetch(&filters, &read_relays);
+        }
         op.complete(total_fetched);
 
-        Ok((total_needed, total_fetched))
+        Ok((requested, total_fetched))
     }
 
     /// Recursive worker for [`load_publication_tree`]. Returns a boxed future so
@@ -1932,21 +1969,26 @@ impl<'a> PublicationEngine<'a> {
             //    indexes interleaved, matching `build_toc`). A nested index is
             //    in-horizon iff there is depth budget left and it doesn't
             //    point back up the path.
-            let children: Vec<PubChildRef> = pub_
-                .children()
+            //    Events the index lists by `e` tag (a video, a poll) sit
+            //    between them, where the author put them.
+            let mut listed: Vec<(NAddr, String)> = Vec::new();
+            let children: Vec<PubChildRef> = crate::contents::child_refs(&event)
                 .into_iter()
                 .map(|child| match child {
-                    Child::Section(section) => PubChildRef {
-                        addr: section.addr.clone(),
-                        is_index: false,
-                        in_horizon: true,
-                    },
-                    Child::Nested(nested) => PubChildRef {
-                        addr: nested.addr.clone(),
-                        is_index: true,
-                        in_horizon: remaining_depth > 0
-                            && !child_ancestors.contains(&nested.addr),
-                    },
+                    crate::contents::ChildRef::Event { id, pubkey } => {
+                        let addr = crate::contents::slot_addr(&id, &pubkey);
+                        listed.push((addr.clone(), id));
+                        PubChildRef { addr, is_index: false, in_horizon: true }
+                    }
+                    crate::contents::ChildRef::Addr(addr) => {
+                        let is_index = addr.kind == KIND_PUBLICATION_INDEX;
+                        PubChildRef {
+                            in_horizon: !is_index
+                                || (remaining_depth > 0 && !child_ancestors.contains(&addr)),
+                            is_index,
+                            addr,
+                        }
+                    }
                 })
                 .collect();
 
@@ -2039,6 +2081,39 @@ impl<'a> PublicationEngine<'a> {
                             addr,
                             depth: depth + 1,
                             message: "Section not found".into(),
+                        },
+                    };
+                    if !emit_pub_event(&tx, &counter, ev).await {
+                        return; // receiver gone — abort
+                    }
+                }
+            }
+
+            // 4b. The events listed by id: same two passes, same one event
+            //     (Leaf or Error) per child.
+            if !listed.is_empty() {
+                let contents = crate::contents::ContentsEngine::new(self.engine);
+                let ids: Vec<String> = listed.iter().map(|(_, id)| id.clone()).collect();
+                let mut found = contents.by_ids(&ids).await;
+                let missing: Vec<String> =
+                    ids.into_iter().filter(|id| !found.contains_key(id)).collect();
+                if !missing.is_empty() && !matches!(policy, FetchPolicy::LocalOnly) {
+                    let trigger = if fetch_always {
+                        crate::network::FetchTrigger::FetchAlways
+                    } else {
+                        crate::network::FetchTrigger::LocalFirst
+                    };
+                    self.fetch_filters_batched(&crate::contents::id_filters(&missing), trigger)
+                        .await;
+                    found.extend(contents.by_ids(&missing).await);
+                }
+                for (addr, id) in listed {
+                    let ev = match found.get(&id) {
+                        Some(leaf) => leaf_pub_event(addr, depth + 1, leaf, None),
+                        None => PubLoadEvent::Error {
+                            addr,
+                            depth: depth + 1,
+                            message: "Event not found".into(),
                         },
                     };
                     if !emit_pub_event(&tx, &counter, ev).await {
@@ -5635,18 +5710,20 @@ mod tests {
         let s_30023 = NAddr::new(30023, &pk, "longform");
         let s_30818 = NAddr::new(30818, &pk, "wiki");
         let nested = NAddr::new(KIND_PUBLICATION_INDEX, &pk, "nested-idx");
+        let video = NAddr::new(34235, &pk, "clip");
         let junk = NAddr::new(1, &pk, "a-note");
         let index = fixture_index(
             &pk,
             "z-root",
             "Zettel Root",
-            &[&s_30041, &s_30023, &s_30818, &nested, &junk],
+            &[&s_30041, &s_30023, &s_30818, &video, &nested, &junk],
         );
         let publication = Publication::from_event(&index, true).expect("from_event");
         // All three zettel kinds become content-leaf sections.
         let section_kinds: Vec<u64> =
             publication.sections.iter().map(|s| s.addr.kind).collect();
-        assert_eq!(publication.sections.len(), 3, "kinds: {section_kinds:?}");
+        assert_eq!(publication.sections.len(), 4, "kinds: {section_kinds:?}");
+        assert!(section_kinds.contains(&34235), "a kind we don't write is still content");
         assert!(section_kinds.contains(&KIND_PUBLICATION_SECTION));
         assert!(section_kinds.contains(&30023));
         assert!(section_kinds.contains(&30818));
@@ -6338,6 +6415,31 @@ mod tests {
             events
         };
         tokio::join!(loader, drain)
+    }
+
+    #[tokio::test]
+    async fn stream_places_listed_events_and_videos_in_tag_order() {
+        let pk = &test_pubkey();
+        let clip = fixture_event(pk, 34235, serde_json::json!([["d", "clip"], ["title", "Clip"], ["imeta", "url https://a/v.mp4", "m video/mp4"]]), "About it");
+        let poll = fixture_event(pk, 1068, serde_json::json!([["d", "poll"], ["option", "0", "Yes"]]), "Is it?");
+        let poll_id = poll["id"].as_str().unwrap().to_string();
+        let gone = "ab".repeat(32);
+        let root = fixture_event(pk, KIND_PUBLICATION_INDEX, serde_json::json!([
+            ["d", "course"], ["title", "Course"],
+            ["e", poll_id, "", pk], ["a", format!("34235:{pk}:clip")], ["e", gone]
+        ]), "");
+        let (engine, _dir) = engine_with_events(&[clip, poll, root]).await;
+        let addr = NAddr::new(KIND_PUBLICATION_INDEX, pk, "course");
+        let (total, events) = stream_to_vec(&engine, &addr, 1).await;
+        assert_eq!(total, 4, "index + three children, each answered once");
+        let PubLoadEvent::Index { children, .. } = &events[0] else { panic!("index first") };
+        assert_eq!(children.iter().map(|c| c.addr.d_tag.as_str()).collect::<Vec<_>>(), vec![poll_id.as_str(), "clip", gone.as_str()]);
+        let cards: Vec<(u64, Option<String>)> = events.iter().filter_map(|e| match e {
+            PubLoadEvent::Leaf { card: Some(c), content, .. } => { assert!(content.is_none()); Some((c.kind, c.text.clone())) }
+            _ => None,
+        }).collect();
+        assert_eq!(cards, vec![(34235, Some("About it".into())), (1068, Some("Is it?".into()))]);
+        assert_eq!(events.iter().filter(|e| matches!(e, PubLoadEvent::Error { .. })).count(), 1);
     }
 
     #[tokio::test]

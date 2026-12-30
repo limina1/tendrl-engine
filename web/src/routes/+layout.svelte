@@ -20,6 +20,7 @@
 	import MenuHelpModal from '$lib/components/MenuHelpModal.svelte';
 	import ToastStack from '$lib/components/ToastStack.svelte';
 	import TextPromptModal from '$lib/components/TextPromptModal.svelte';
+	import LinkConfirmModal from '$lib/components/LinkConfirmModal.svelte';
 	import FetchActivityModal from '$lib/components/FetchActivityModal.svelte';
 	import HighlightComposerModal from '$lib/components/HighlightComposerModal.svelte';
 	import InsertionComposerModal from '$lib/components/InsertionComposerModal.svelte';
@@ -198,6 +199,9 @@
 <!-- Global in-app text prompt (window.prompt replacement) — renders
      nothing unless some caller has a promptText() pending. -->
 <TextPromptModal />
+
+<!-- Asks before any web link leaves the app. -->
+<LinkConfirmModal />
 
 <FetchActivityModal />
 

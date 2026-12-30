@@ -1,6 +1,6 @@
 <script lang="ts">
 	import * as api from '$lib/api';
-	import type { LazySection } from '$lib/types';
+	import { isSlotAddr, type LazySection } from '$lib/types';
 	import { threadContainsId, type ThreadNode } from '$lib/discussions/thread';
 	import type { Highlight } from '$lib/discussions/highlights';
 	import { getAppState } from '$lib/state.svelte';
@@ -192,7 +192,7 @@
 	{#if section?.title}
 		<div class="paginated-title">
 			<span class="paginated-title__text">{section.title}</span>
-			<PoolStateBadges
+			{#if !isSlotAddr(section.addr)}<PoolStateBadges
 				item={app.findPoolItemByAddr(section.addr)}
 				onpillctx={() => app.pillActionByAddr(section.addr, 'context')}
 				onpillcmp={() => app.pillActionByAddr(section.addr, 'compose')}
@@ -200,8 +200,8 @@
 				signed={section.signed}
 				relays={section.relays}
 				orientation="horizontal"
-			/>
-			{#if onannotate}
+			/>{/if}
+			{#if onannotate && !section.card}
 				<button
 					class="section-annotate"
 					onclick={() => onannotate?.(section)}
@@ -229,7 +229,7 @@
 			<div
 				class="section pv-section"
 				class:anchor-hot={hot}
-				data-section-addr={`${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}`}
+				data-section-addr={isSlotAddr(section.addr) ? undefined : `${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}`}
 			>
 				{#if hot}
 					<span class="anchor-tip">{hotAddr?.count ?? 0} {hotAddr?.count === 1 ? 'card' : 'cards'} →</span>

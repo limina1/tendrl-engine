@@ -59,6 +59,7 @@ pub mod bunker;
 pub mod chat;
 pub mod claude_sessions;
 pub mod config;
+pub mod contents;
 pub mod context;
 pub mod discussions;
 pub mod document;

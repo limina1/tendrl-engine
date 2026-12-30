@@ -570,6 +570,9 @@ pub enum RefSyntax {
     /// The nostrdown `{{ }}` / `[[ ]]` layer **and** NIP-27 `nostr:npub1…` /
     /// `nostr:nprofile1…` mentions — documents (30041 sections and the rest).
     Nostrdown,
+    /// [`RefSyntax::Nostrdown`] plus NIP-54's own wikilinks — `[topic][]` and
+    /// `[label][Topic]` — for a kind-30818 wiki page.
+    Wiki,
     /// NIP-27 `nostr:npub1…` / `nostr:nprofile1…` mentions only — social kinds
     /// (kind-1 notes, kind-1111 comments) carry no nostrdown, so a literal
     /// `{{…}}` in them stays text.
@@ -578,10 +581,11 @@ pub enum RefSyntax {
 
 impl RefSyntax {
     /// The syntax a kind's content is read with: 1 / 1111 → NIP-27 only;
-    /// anything else (or unknown) → nostrdown + NIP-27.
+    /// 30818 → nostrdown + NIP-27 + NIP-54 wikilinks; anything else (or unknown) → nostrdown + NIP-27.
     pub fn for_kind(kind: Option<u32>) -> Self {
         match kind {
             Some(1) | Some(1111) => RefSyntax::Nip27,
+            Some(30818) => RefSyntax::Wiki,
             _ => RefSyntax::Nostrdown,
         }
     }
@@ -627,6 +631,148 @@ pub fn nip27_mentions(content: &str) -> Vec<NostrdownRef> {
     out
 }
 
+/// NIP-21 links `[label](nostr:naddr1…)` in any document, and with `wiki`
+/// NIP-54's reference-style wikilinks: `[topic][]` / `[label][Topic]` name a
+/// wiki page, unless the text defines them (`[topic]: nostr:…` is a NIP-21
+/// link; `[topic]: https://…` is the markup's own link, left alone).
+///
+/// Skipped: inline code and fenced blocks, escaped or image brackets
+/// (`\[`, `![`), a bracket glued to a word (`a[i][]`, a macro's
+/// `image::x[…]`), and a numeric target (`[0][1]`). Pure.
+pub fn bracket_links(content: &str, wiki: bool) -> Vec<NostrdownRef> {
+    let mut defs: std::collections::HashMap<String, String> = Default::default();
+    let mut code: Vec<(usize, usize)> = Vec::new();
+    let (mut at, mut fence) = (0, None::<&str>);
+    for line in content.split_inclusive('\n') {
+        let t = line.trim();
+        let marker = ["```", "~~~", "----"].into_iter().find(|m| t.starts_with(m));
+        match fence {
+            Some(f) => {
+                code.push((at, at + line.len()));
+                if t.starts_with(f) {
+                    fence = None;
+                }
+            }
+            // A lone `----` opens an AsciiDoc listing only when it closes.
+            None if marker == Some("----") => {
+                if t.bytes().all(|b| b == b'-') && content[at + line.len()..].lines().any(|l| l.trim() == t) {
+                    fence = marker;
+                }
+            }
+            None if marker.is_some() => {
+                code.push((at, at + line.len()));
+                fence = marker;
+            }
+            None => {
+                if let Some((k, v)) = t.strip_prefix('[').and_then(|r| r.split_once("]:")) {
+                    if !v.trim().is_empty() {
+                        defs.insert(normalize(k), v.trim().to_string());
+                    }
+                }
+            }
+        }
+        at += line.len();
+    }
+
+    let bytes = content.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(&(_, end)) = code.iter().find(|(s, e)| *s <= i && i < *e) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            // Inline code runs to the next run of as many backticks.
+            let n = bytes[i..].iter().take_while(|b| **b == b'`').count();
+            let after = i + n;
+            i = content[after..].find(&"`".repeat(n)).map(|p| after + p + n).unwrap_or(after);
+            continue;
+        }
+        let glued = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'\\' | b'!' | b'[' | b']' | b':'));
+        if bytes[i] != b'[' || glued {
+            i += 1;
+            continue;
+        }
+        match bracket_link_at(content, i, wiki, &defs) {
+            Some(r) => {
+                i = r.end;
+                out.push(r);
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+fn bracket_link_at(
+    content: &str,
+    start: usize,
+    wiki: bool,
+    defs: &std::collections::HashMap<String, String>,
+) -> Option<NostrdownRef> {
+    // The label: one line-wrapped run without nested brackets.
+    let bracketed = |from: usize| -> Option<(&str, usize)> {
+        let rest = content[from..].strip_prefix('[')?;
+        let len = rest.find(['[', ']'])?;
+        let inner = &rest[..len];
+        (rest.as_bytes()[len] == b']' && !inner.contains("\n\n")).then_some((inner.trim(), from + 1 + len + 1))
+    };
+    let (label, after) = bracketed(start)?;
+    if label.is_empty() {
+        return None;
+    }
+    let clean = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(rest) = content[after..].strip_prefix('(') {
+        let len = rest.find(')')?;
+        return entity_link(rest[..len].trim(), clean, start, after + 1 + len + 1);
+    }
+    if !wiki {
+        return None;
+    }
+    let (named, end) = bracketed(after)?;
+    let topic = if named.is_empty() { label } else { named };
+    let target = normalize(topic);
+    if target.is_empty() || target.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(url) = defs.get(&target) {
+        return entity_link(url, clean, start, end);
+    }
+    Some(NostrdownRef {
+        kind: RefKind::Wiki,
+        target,
+        raw_target: topic.to_string(),
+        is_entity: false,
+        display: Some(clean),
+        start,
+        end,
+    })
+}
+
+/// `uri` as a link shown as `label` — a profile is a mention, anything else a
+/// reference. `None` unless it is a `nostr:` URI that decodes.
+fn entity_link(uri: &str, label: String, start: usize, end: usize) -> Option<NostrdownRef> {
+    use crate::nip19::Decoded;
+    if !uri.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("nostr:")) {
+        return None;
+    }
+    let entity = &uri[6..];
+    let kind = match crate::nip19::decode(entity).ok()? {
+        Decoded::Npub { .. } | Decoded::Nprofile { .. } => RefKind::Mention,
+        _ => RefKind::Ref,
+    };
+    Some(NostrdownRef {
+        kind,
+        target: entity.to_ascii_lowercase(),
+        raw_target: uri.to_string(),
+        is_entity: true,
+        display: Some(label),
+        start,
+        end,
+    })
+}
+
 /// The references in `content` read with `syntax`, in source order: for
 /// [`RefSyntax::Nostrdown`] the `{{ }}` / `[[ ]]` tokens plus any NIP-27
 /// mention outside them (a `nostr:npub…` written inside a token belongs to
@@ -637,14 +783,15 @@ pub fn parse_with(content: &str, syntax: RefSyntax) -> Vec<NostrdownRef> {
         return mentions;
     }
     let mut refs = parse(content);
-    if mentions.is_empty() {
-        return refs;
+    // Each later syntax fills in around the ones before it, so a `nostr:`
+    // inside a token or a link belongs to that token or link.
+    for more in [bracket_links(content, syntax == RefSyntax::Wiki), mentions] {
+        let outside: Vec<NostrdownRef> = more
+            .into_iter()
+            .filter(|m| !refs.iter().any(|r| m.start < r.end && r.start < m.end))
+            .collect();
+        refs.extend(outside);
     }
-    let outside: Vec<NostrdownRef> = mentions
-        .into_iter()
-        .filter(|m| !refs.iter().any(|r| m.start < r.end && r.start < m.end))
-        .collect();
-    refs.extend(outside);
     refs.sort_by_key(|r| r.start);
     refs
 }
@@ -1698,5 +1845,36 @@ mod tests {
         let (out, edits) = link_terms("nothing here", RelinkFormat::Markdown, &[t("absent", "x")]);
         assert_eq!(out, "nothing here");
         assert!(edits.is_empty());
+    }
+
+    const COURSE_LINK: &str = "nostr:naddr1qqzxvet9vsq3vamnwvaz7tmjv4kxz7fwwpexjmtpdshxuet5qgs098y6n8mdq6ejh7xud8vmx4gqupn2d4j0gxk3sg95hpmu5fgzf6srqsqqq7rzf6vmdq";
+
+    #[test]
+    fn nip21_markdown_link_is_a_ref() {
+        let text = format!("é your [feed]({COURSE_LINK}) is; ![x]({COURSE_LINK}) `[y]({COURSE_LINK})` [web](https://a.b)");
+        let refs = parse_with(&text, RefSyntax::Nostrdown);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].kind, RefKind::Ref);
+        assert_eq!(refs[0].display.as_deref(), Some("feed"));
+        assert_eq!(&text[refs[0].start..refs[0].end], format!("[feed]({COURSE_LINK})"));
+        // A social kind keeps NIP-27 only.
+        assert!(parse_with(&text, RefSyntax::Nip27).is_empty());
+    }
+
+    #[test]
+    fn nip54_wikilinks_only_on_a_wiki_page() {
+        let text = "A [secret key][] and [lightning network][Lightning Network]. a[i][] [0][1] `[code][]`\n\n[known][] [site][]\n\n[site]: https://x.y\n";
+        let wiki = parse_with(text, RefSyntax::for_kind(Some(30818)));
+        let got: Vec<(&str, &str)> = wiki.iter().map(|r| (r.target.as_str(), r.display.as_deref().unwrap())).collect();
+        assert_eq!(got, vec![("secret-key", "secret key"), ("lightning-network", "lightning network"), ("known", "known")]);
+        assert!(parse_with(text, RefSyntax::for_kind(Some(30041))).is_empty());
+    }
+
+    #[test]
+    fn nip54_defined_reference_links_to_its_event() {
+        let text = format!("[the feed][]\n\n[the feed]: {COURSE_LINK}\n");
+        let r = &parse_with(&text, RefSyntax::Wiki)[0];
+        assert!(r.is_entity);
+        assert_eq!(r.kind, RefKind::Ref);
     }
 }

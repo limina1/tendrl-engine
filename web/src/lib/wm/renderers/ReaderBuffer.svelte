@@ -21,7 +21,7 @@
 	import SectionCard from '$lib/components/SectionCard.svelte';
 	import NoteView from '$lib/components/NoteView.svelte';
 	import type { NostrEvent, SearchResult } from '$lib/types';
-	import { tagFromEvent } from '$lib/types';
+	import { isProseKind, isSlotAddr, tagFromEvent } from '$lib/types';
 	import ProfileName from '$lib/components/ProfileName.svelte';
 	import PoolStateBadges from '$lib/components/PoolStateBadges.svelte';
 	import { getActiveStore, type NavAction } from '../buffer-store.svelte';
@@ -38,6 +38,7 @@
 		LazySection,
 		NAddr,
 		PubLoadEvent,
+		EventCard,
 		PublicationDetail,
 		TagEntry,
 		ViewMode,
@@ -287,6 +288,8 @@
 		/** Explicit AsciiDoc anchors (UTF-8 byte offsets) off the leaf event —
 		 *  carried onto the section so a `<<id>>` can find its target. */
 		anchors?: AnchorEntry[];
+		eventId?: string | null;
+		card?: EventCard | null;
 	};
 	// Two reading modes — paged (one section per page) and scroll
 	// (continuous). The outline view is gone (2026-09-11): the § toc
@@ -1745,7 +1748,9 @@
 					forked: n.forked,
 					effective_format: n.effectiveFormat ?? null,
 					format_source: n.formatSource ?? 'none',
-					anchors: n.anchors
+					anchors: n.anchors,
+					event_id: n.eventId,
+					card: n.card
 				});
 				if (ancestors.has(key)) return; // cycle — node shown, subtree cut
 				const next = new Set(ancestors).add(key);
@@ -1875,7 +1880,9 @@
 					links: ev.links ?? [],
 					effectiveFormat: ev.effective_format ?? null,
 					formatSource: ev.format_source ?? 'none',
-					anchors: ev.anchors ?? []
+					anchors: ev.anchors ?? [],
+					eventId: ev.event_id ?? null,
+					card: ev.card ?? null
 				});
 				inHorizon.add(k);
 				resolvedCount++;
@@ -2313,6 +2320,7 @@
 		if (index < 0 || index >= pristineSections.length) return;
 		const cur = pristineSections[index];
 		if (cur.addr.kind === 30040) return; // nested index — refocus, not load
+		if (!isProseKind(cur.addr.kind)) return; // a card — only the stream builds it
 		if (cur.status === 'loaded' || cur.status === 'loading') return;
 		if (loadingPromises.has(index)) return;
 		pristineSections[index] = { ...cur, status: 'loading' };
@@ -2403,6 +2411,11 @@
 		refetchingSection[index] = true;
 		const wasIndex = cur.addr.kind === 30040;
 		try {
+			if (isSlotAddr(cur.addr)) {
+				await api.getEvent(cur.addr.d_tag, { policy: 'fetch_always' });
+				runLoader();
+				return;
+			}
 			const resp = await api.getAddressable(
 				cur.addr.kind,
 				cur.addr.pubkey,
@@ -2412,7 +2425,7 @@
 			const ev = resp.event as
 				| { content?: string; tags?: string[][] }
 				| null;
-			if (wasIndex) {
+			if (wasIndex || !isProseKind(cur.addr.kind)) {
 				// Nested 30040 stub got pulled — re-run the loader so its
 				// children stream in under this focus.
 				if (publication?.addr.pubkey === parsedAddr?.pubkey) runLoader();
@@ -2477,13 +2490,14 @@
 	function openSectionJsonByIndex(index: number) {
 		const s = pristineSections[index];
 		if (!s) return;
-		hintModalRoot();
-		app.openAddressableInModal(s.addr);
+		openSectionJsonBySection(s);
 	}
 
-	function openSectionJsonBySection(s: { addr: { kind: number; pubkey: string; d_tag: string } }) {
+	function openSectionJsonBySection(s: { addr: { kind: number; pubkey: string; d_tag: string }; event_id?: string | null }) {
 		hintModalRoot();
-		app.openAddressableInModal(s.addr);
+		// Kind 0 is the slot of an event listed by id — it has no coordinate.
+		if (s.addr.kind === 0) app.getEventForModal(s.event_id ?? s.addr.d_tag);
+		else app.openAddressableInModal(s.addr);
 	}
 
 	function extractPublicationTags(pub: PublicationDetail | null): TagEntry[] {
@@ -2553,12 +2567,21 @@
 			{
 				pub_addr: publication?.addr ?? null,
 				pub_event_id: publicationEventId(publication),
-				section_order: pristineSections.map((s) => s.addr)
+				section_order: pristineSections.filter((s) => !isSlotAddr(s.addr)).map((s) => s.addr)
 			}
 		);
 		for (const s of pristineSections) {
 			if (s.status !== 'loaded' || s.content == null) continue;
 			app.importSectionToCompose(s.addr, s.title, s.content);
+		}
+		// The composer writes text: say what it leaves out rather than let a
+		// republish drop it unnoticed.
+		const cards = pristineSections.filter((s) => s.card).length;
+		if (cards > 0) {
+			app.pushToast(
+				`${cards} video / other event${cards === 1 ? ' is' : 's are'} not in this draft — the composer edits text only`,
+				'info'
+			);
 		}
 		return true;
 	}

@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import type { LazySection } from '$lib/types';
+	import { isSlotAddr, type LazySection } from '$lib/types';
 	import { getAppState } from '$lib/state.svelte';
 	import * as api from '$lib/api';
 
@@ -9,10 +9,11 @@
 	import RichContent from './RichContent.svelte';
 	import NotesStrip from './NotesStrip.svelte';
 	import EventLinks from './EventLinks.svelte';
+	import EventCard from './EventCard.svelte';
 	import NarrationStrip from './NarrationStrip.svelte';
 	import { threadContainsId, type ThreadNode } from '$lib/discussions/thread';
 	import { type Highlight, type HighlightSpan } from '$lib/discussions/highlights';
-	import { coordMatchesAddr, type ResolvedRef, type ParsedToken } from '$lib/nostr/nostrdown';
+	import { coordMatchesAddr, mayHaveRefs, type ResolvedRef, type ParsedToken } from '$lib/nostr/nostrdown';
 	import { registerResolveView } from '$lib/nostr/resolve-status.svelte';
 	import { readingVars } from '$lib/theme/reading.svelte';
 	import type { ResolutionTracker } from '$lib/nostr/resolution-progress.svelte';
@@ -228,7 +229,7 @@
 		const parts: string[] = [];
 		for (const s of sections) {
 			if (s.status !== 'loaded' || !s.content || !s.addr) continue;
-			if (!(s.content.includes('{{') || s.content.includes('[['))) continue;
+			if (!mayHaveRefs(s.content)) continue;
 			parts.push(`${addrKey(s.addr)}:${s.content.length}`);
 		}
 		const sib = siblings?.map((s) => `${s.d_tag}:${s.title ?? ''}`).join(',') ?? '';
@@ -250,7 +251,7 @@
 			const eligible: api.ResolveNostrdownItem[] = [];
 			for (const s of sections) {
 				if (s.status !== 'loaded' || !s.content || !s.addr) continue;
-				if (!(s.content.includes('{{') || s.content.includes('[['))) continue;
+				if (!mayHaveRefs(s.content)) continue;
 				eligible.push({
 					key: addrKey(s.addr),
 					content: s.content,
@@ -596,7 +597,7 @@
 				class:anchor-hot={hot}
 				style="--depth:{section.depth ?? 0}"
 				data-section-index={i}
-				data-section-addr={section.addr ? `${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}` : undefined}
+				data-section-addr={section.addr && !isSlotAddr(section.addr) ? `${section.addr.kind}:${section.addr.pubkey}:${section.addr.d_tag}` : undefined}
 			>
 				{#if hot}
 					<span class="anchor-tip">{hotAddr?.count ?? 0} {hotAddr?.count === 1 ? 'card' : 'cards'} →</span>
@@ -605,7 +606,7 @@
 				{#if !isCompanion(section) && (section.title || onviewjson)}
 					<h3 class="section-title">
 						<span class="section-title__text">{section.title ?? ''}</span>
-						<PoolStateBadges
+						{#if !isSlotAddr(section.addr)}<PoolStateBadges
 							item={app.findPoolItemByAddr(section.addr)}
 							onpillctx={() => app.pillActionByAddr(section.addr, 'context')}
 							onpillcmp={() => app.pillActionByAddr(section.addr, 'compose')}
@@ -613,8 +614,8 @@
 							signed={section.signed}
 							relays={section.relays}
 							orientation="horizontal"
-						/>
-						{#if onannotate}
+						/>{/if}
+						{#if onannotate && !section.card}
 							<button
 								class="section-annotate"
 								onclick={() => onannotate?.(section)}
@@ -630,7 +631,7 @@
 						{/if}
 					</h3>
 				{/if}
-				{#if !isCompanion(section) && section.status === 'loaded' && section.addr}
+				{#if !isCompanion(section) && !section.card && section.status === 'loaded' && section.addr}
 					<NarrationStrip
 						coord={addrKey(section.addr)}
 						title={section.title ?? ''}
@@ -643,7 +644,9 @@
 					<!-- Loaded-and-empty renders nothing. It used to fall through
 					     to the pending skeleton below and pulse forever — empty
 					     companion sections looked permanently "waiting to load". -->
-					{#if section.content}
+					{#if section.card}
+						<EventCard card={section.card} title={section.title} onmenu={onviewjson ? () => onviewjson?.(section) : undefined} />
+					{:else if section.content}
 						{@const k = section.addr ? addrKey(section.addr) : ''}
 						{@const ly = decideFor(section, publicationAtag ?? null, layerPick, forceSource)}
 						<RichContent

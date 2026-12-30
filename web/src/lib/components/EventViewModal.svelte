@@ -20,6 +20,7 @@
 	import { runTour, consumeArmedTour } from '$lib/wm/discovery.svelte';
 	import { openMenuHelp } from '$lib/wm/menu-help.svelte';
 	import { promptText } from '$lib/wm/text-prompt.svelte';
+	import { askOpenLink } from '$lib/link-gate.svelte';
 	import type { ShelfSummary } from '$lib/types';
 
 	let {
@@ -228,19 +229,36 @@
 	// document came from), ⟳ runs the gated widening round. A chip with one
 	// event opens that event's menu in place (breadcrumb back); with
 	// several it unfolds a list.
-	type AttGroup = 'comments' | 'highlights' | 'narration_index' | 'index' | 'sections' | 'narration_leaves';
+	type AttGroup = 'comments' | 'highlights' | 'narration_index' | 'index' | 'narration_leaves';
 	const ATT_CHIPS: { key: AttGroup; label: string; color: string; title: string }[] = [
 		{ key: 'comments', label: 'comments', color: '#e8872b', title: 'NIP-22 comments on this event' },
 		{ key: 'highlights', label: 'highlights', color: '#d4b400', title: 'NIP-84 highlights of this event' },
 		{ key: 'narration_index', label: 'narration index', color: '#3cab5a', title: 'Kind-32176 narration indexes (Blossom piece-index roots) bound to the publication' },
 		{ key: 'index', label: '30040 index', color: '#3b82f6', title: 'The publication index this event belongs to' },
-		{ key: 'sections', label: 'sections', color: '#2bb5a8', title: "This index's own sections and nested indexes, in reading order" },
 		{ key: 'narration_leaves', label: 'audio', color: '#9b5de5', title: 'Kind-32176 narration leaves — one Blossom audio blob each' }
 	];
-	const ATTACHED_KINDS = new Set([30040, 30041, 30023, 30818, 30817, 32176, 1111, 9802]);
+	// What the publication itself contains: one chip per kind the engine found
+	// walking its tree (`contents`), whatever the kinds are.
+	const CONTENT_COLORS: Record<number, string> = {
+		30040: '#3b82f6', 30041: '#2bb5a8', 30023: '#2bb5a8', 30818: '#7aa35a', 30817: '#7aa35a',
+		21: '#e0527a', 22: '#e0527a', 34235: '#e0527a', 34236: '#e0527a', 20: '#c779d0', 1068: '#d08b4c'
+	};
+	const contentKey = (b: api.KindBucket) => `kind:${b.kind ?? '?'}`;
+	const kindText = (b: api.KindBucket) =>
+		b.kind === null ? 'not fetched' : (KIND_LABEL[b.kind] ?? b.name ?? `kind ${b.kind}`);
+	/** Two kinds can share a name (video: 21 and 34235) — then the number tells. */
+	const contentLabel = (b: api.KindBucket) => {
+		const text = kindText(b);
+		const twin = attached?.contents?.some((o) => o !== b && kindText(o) === text);
+		return twin ? `${text} ${b.kind}` : text;
+	};
+	// Everything but identity lists can hang off, or sit in, a document.
+	const NOT_ATTACHED = new Set([0, 3]);
 	let attached = $state<api.AttachedResponse | null>(null);
 	let attachedLoading = $state(false);
-	let attachedOpen = $state<AttGroup | null>(null);
+	/** The unfolded chip: an attached group, or `kind:<n>` for a content chip. */
+	let attachedOpen = $state<string | null>(null);
+	const attachedOpenList = $derived(attachedOpen ? attList(attachedOpen) : []);
 	const attIsSelf = $derived(
 		!!attached?.publication && attached.publication.id.toLowerCase() === n.id.toLowerCase()
 	);
@@ -251,7 +269,7 @@
 		const kind = n.kind;
 		attached = null;
 		attachedOpen = null;
-		if (!ATTACHED_KINDS.has(kind)) return;
+		if (NOT_ATTACHED.has(kind)) return;
 		const key = coord ?? currentId;
 		const policy: 'local_only' | 'local_first' = attachedRound.has(key) ? 'local_only' : 'local_first';
 		attachedRound.add(key);
@@ -285,8 +303,13 @@
 		app.eventModalData = ev as NostrEvent;
 	}
 
-	function attClick(g: AttGroup) {
-		const list = attached?.[g] ?? [];
+	function attList(key: string): api.AttachedEvent[] {
+		if (key.startsWith('kind:')) return attached?.contents?.find((b) => contentKey(b) === key)?.events ?? [];
+		return attached?.[key as AttGroup] ?? [];
+	}
+
+	function attClick(g: string) {
+		const list = attList(g);
 		if (list.length === 1) attNav(list[0]);
 		else if (list.length > 1) attachedOpen = attachedOpen === g ? null : g;
 	}
@@ -294,8 +317,7 @@
 	// Hovering a highlight row says what hangs off it (annotations,
 	// comments) — counts are asked for when the list unfolds.
 	$effect(() => {
-		const list = attachedOpen && attached ? attached[attachedOpen] : [];
-		const ids = list.filter((ev) => ev.kind === 9802).map((ev) => ev.id);
+		const ids = attachedOpenList.filter((ev) => ev.kind === 9802).map((ev) => ev.id);
 		if (ids.length) untrack(() => wantHighlightCounts(ids));
 	});
 
@@ -321,7 +343,7 @@
 				return `${base}${voice ? ` · ${voice}` : ''}${children ? ` · ${children} section${children === 1 ? '' : 's'}` : ''}`;
 			}
 			default:
-				return attTag(ev, 'title') ?? attTag(ev, 'd') ?? shortHex(ev.id, 6, 4);
+				return attTag(ev, 'title') ?? attTag(ev, 'd') ?? (clip(ev.content) || shortHex(ev.id, 6, 4));
 		}
 	}
 
@@ -859,7 +881,13 @@
 		30817: 'spec',
 		30818: 'wiki page',
 		30045: 'bookshelf',
-		32176: 'narration'
+		32176: 'narration',
+		20: 'picture',
+		21: 'video',
+		22: 'short video',
+		34235: 'video',
+		34236: 'short video',
+		1068: 'poll'
 	};
 
 	function formatTime(ts: number): string {
@@ -977,7 +1005,7 @@
 			return;
 		}
 		if (action.kind === 'link') {
-			window.open(action.url, '_blank', 'noopener,noreferrer');
+			askOpenLink(action.url);
 			return;
 		}
 		if (action.kind === 'reader') {
@@ -1163,7 +1191,7 @@
 				<div class="evm__att-chips">
 					{#each ATT_CHIPS as c (c.key)}
 						{@const count = attached?.[c.key]?.length ?? 0}
-						{#if !(c.key === 'index' && (n.kind === 30040 || count === 0)) && !(c.key === 'sections' && n.kind !== 30040)}
+						{#if !(c.key === 'index' && (n.kind === 30040 || count === 0))}
 							<button
 								class="evm__att-chip"
 								class:evm__att-chip--open={attachedOpen === c.key}
@@ -1191,9 +1219,30 @@
 						aria-label="Fetch attached events"
 					><RefreshIcon spinning={attachedLoading} /></button>
 				</div>
-				{#if attachedOpen && attached}
+				{#if attached?.contents?.length}
+					<div class="evm__att-chips">
+						<span class="evm__att-dim">in this publication</span>
+						{#each attached.contents as b (contentKey(b))}
+							{@const local = b.events.length}
+							<button
+								class="evm__att-chip"
+								class:evm__att-chip--open={attachedOpen === contentKey(b)}
+								class:evm__att-chip--empty={local === 0}
+								style="--att: {CONTENT_COLORS[b.kind ?? -1] ?? '#8a8f98'}"
+								disabled={local === 0}
+								onclick={() => attClick(contentKey(b))}
+								title="{b.kind === null ? 'Listed by event id' : `Kind ${b.kind}`} — {b.total} listed{b.missing ? `, ${b.missing} not fetched yet (⟳ fetches them)` : ''}"
+							>
+								<span class="evm__att-dot" aria-hidden="true"></span>
+								{contentLabel(b)}
+								<span class="evm__att-n">{b.missing && local ? `${local}/${b.total}` : b.total}</span>
+							</button>
+						{/each}
+					</div>
+				{/if}
+				{#if attachedOpen && attachedOpenList.length > 0}
 					<div class="evm__att-list">
-						{#each attached[attachedOpen] as ev (ev.id)}
+						{#each attachedOpenList as ev (ev.id)}
 							<button
 								class="evm__att-row"
 								onclick={() => attNav(ev)}
