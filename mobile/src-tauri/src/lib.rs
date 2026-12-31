@@ -12,11 +12,12 @@
 //!      exactly like desktop; the LMDB mapsize is capped for mobile) and
 //!      `server::start` on the loopback port. The token gates `/api/`:
 //!      `127.0.0.1` is reachable by every app on the device.
-//!   3. Once the port is bound, `navigate()` the WebView to the engine
-//!      origin with `?shell=mobile` (mobile shell selection) and
-//!      `auth_token=` (captured into a cookie by the SPA's boot module,
-//!      then scrubbed from the URL). On a failed boot, the error is
-//!      eval()'d into the splash instead of a silent hang. SPA-persisted
+//!   3. Once the port is bound AND the splash has finished loading,
+//!      `navigate()` the WebView to the engine origin with `?shell=mobile`
+//!      (mobile shell selection) and `auth_token=` (captured into a cookie
+//!      by the SPA's boot module, then scrubbed from the URL) — see
+//!      [`hand_off`] for why the order matters. On a failed boot, the error
+//!      is eval()'d into the splash instead of a silent hang. SPA-persisted
 //!      state is keyed to the destination origin, so the splash→engine
 //!      navigation touches none of it.
 //!
@@ -84,6 +85,87 @@ fn set_ort_dylib_path() {
     tracing::info!("ORT_DYLIB_PATH=libonnxruntime.so (resolved via app linker namespace)");
 }
 
+/// How long the hand-off waits for the splash before navigating anyway.
+const SPLASH_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long attempt `n` (from 1) may take before the load is started over.
+/// A navigate() cancels the load in flight, so on a phone short of memory —
+/// where the first page can take many seconds — a short retry would keep
+/// killing the very load it is waiting for.
+fn attempt_patience(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((8 * u64::from(attempt)).min(60))
+}
+
+/// Move the WebView from the splash to the engine, and keep it there.
+///
+/// Two loads compete for one WebView. wry *posts* the splash load to the view
+/// (`loadUrlMainThread` → `View.post`), where it waits until the view is
+/// attached to the window, but runs a navigate() as soon as the UI thread
+/// reads its pipe. When the UI thread is slow (memory pressure: a cold
+/// WebView start pages in from flash) the engine load can therefore go FIRST
+/// and the splash load replaces it. `url()` cannot tell: a WebView reports a
+/// load that has only just been requested as its URL, so the old "are we on
+/// the engine origin?" check said yes, the retries stopped, and the splash
+/// stayed up for good.
+///
+/// So: wait for the splash to have loaded (nothing is queued behind it), and
+/// take only an authenticated API request — the SPA's own code running — as
+/// proof. A splash that loads later (the Activity recreated, or the wait
+/// above ran out) starts the hand-off over.
+async fn hand_off(
+    window: tauri::WebviewWindow,
+    target: tauri::Url,
+    mut splash_loads: tokio::sync::watch::Receiver<u32>,
+    api_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    use std::sync::atomic::Ordering;
+    const POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+    if tokio::time::timeout(SPLASH_WAIT, splash_loads.wait_for(|n| *n > 0))
+        .await
+        .is_err()
+    {
+        tracing::warn!("splash not loaded after {SPLASH_WAIT:?} — navigating anyway");
+    }
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        splash_loads.borrow_and_update();
+        let before = api_requests.load(Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        tracing::info!("navigating to the engine (attempt {attempt})");
+        if let Err(e) = window.navigate(target.clone()) {
+            tracing::warn!("navigate attempt {attempt}: {e}");
+        }
+        let up = loop {
+            tokio::time::sleep(POLL).await;
+            if splash_loads.has_changed().unwrap_or(false) {
+                tracing::warn!("splash loaded over the engine page — handing off again");
+                break false;
+            }
+            if api_requests.load(Ordering::Relaxed) > before {
+                break true;
+            }
+            if started.elapsed() >= attempt_patience(attempt) {
+                tracing::warn!("no sign of the web app after {:?}", started.elapsed());
+                break false;
+            }
+        };
+        if up {
+            tracing::info!(
+                "web app is up (attempt {attempt}, {} ms)",
+                started.elapsed().as_millis()
+            );
+            // Err = the WebView is gone for good; nothing left to hand off.
+            if splash_loads.changed().await.is_err() {
+                return;
+            }
+            tracing::info!("splash is back — handing off again");
+            attempt = 0;
+        }
+    }
+}
+
 fn per_boot_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("OS randomness for the loopback token");
@@ -141,11 +223,22 @@ pub fn run() {
             // WebView FIRST, on the bundled splash — the engine boot below
             // runs in a spawned task, off the main thread, so a slow first
             // boot shows a spinner instead of eating the ANR window.
+            let (splash_tx, splash_loads) = tokio::sync::watch::channel(0u32);
             let window = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
+            .on_page_load(move |_, page| {
+                // Everything that isn't the engine's loopback origin is the
+                // splash — the WebView has no third page.
+                if matches!(page.event(), tauri::webview::PageLoadEvent::Finished)
+                    && page.url().host_str() != Some("127.0.0.1")
+                {
+                    tracing::info!("splash loaded");
+                    splash_tx.send_modify(|n| *n += 1);
+                }
+            })
             .build()?;
 
             let handle = app.handle().clone();
@@ -192,54 +285,7 @@ pub fn run() {
                         );
                         match url.parse::<tauri::Url>() {
                             Ok(target) => {
-                                // The Android WebView is created asynchronously
-                                // while the engine boots in parallel — and the
-                                // engine wins by a wide margin (observed: bound
-                                // in 18 ms on a warm store). navigate() only
-                                // queues an event-loop message; if the webview
-                                // doesn't exist yet the message is DROPPED
-                                // silently and the splash never leaves. Retry
-                                // until the webview actually reports the
-                                // engine origin.
-                                // Unbounded: there is no useful failure state
-                                // — the only thing that can go wrong is the
-                                // webview not existing yet, and the one
-                                // thing to do about that is try again. (A
-                                // capped loop used to give up after 10 s and
-                                // eval() an error the not-yet-existing webview
-                                // dropped too — splash forever, silently.)
-                                let mut attempt = 0u32;
-                                loop {
-                                    attempt += 1;
-                                    if let Err(e) = window.navigate(target.clone()) {
-                                        tracing::warn!("navigate attempt {attempt}: {e}");
-                                    }
-                                    let wait = std::time::Duration::from_millis(
-                                        (200 * u64::from(attempt)).min(1000),
-                                    );
-                                    tokio::time::sleep(wait).await;
-                                    if let Ok(current) = window.url() {
-                                        if current.host_str() == target.host_str()
-                                            && current.port() == target.port()
-                                        {
-                                            tracing::info!(
-                                                "webview on the engine origin \
-                                                 (attempt {attempt})"
-                                            );
-                                            break;
-                                        }
-                                    }
-                                    if attempt % 10 == 0 {
-                                        tracing::warn!(
-                                            "webview not on the engine origin after \
-                                             {attempt} attempts — still retrying"
-                                        );
-                                        let _ = window.eval(
-                                            "document.getElementById('status').textContent = \
-                                             'engine is up — waiting for the web view…';",
-                                        );
-                                    }
-                                }
+                                hand_off(window, target, splash_loads, server.api_requests).await
                             }
                             Err(e) => tracing::error!("engine URL failed to parse: {e}"),
                         }
@@ -252,6 +298,14 @@ pub fn run() {
                             .replace('\\', " ")
                             .replace('"', "'")
                             .replace('\n', " ");
+                        // An eval before the splash exists is dropped, and the
+                        // spinner would then hide the failure for good.
+                        let mut splash_loads = splash_loads;
+                        let _ = tokio::time::timeout(
+                            SPLASH_WAIT,
+                            splash_loads.wait_for(|n| *n > 0),
+                        )
+                        .await;
                         let _ = window.eval(&format!(
                             "document.getElementById('status').textContent = \"{msg}\";\
                              document.querySelector('.ring').style.display = 'none';"
@@ -313,3 +367,15 @@ pub fn run() {
 /// The engine's background-loop pause switch, managed as Tauri state so the
 /// run-loop lifecycle callback can reach it.
 struct BackgroundGate(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(test)]
+mod tests {
+    use super::attempt_patience;
+
+    #[test]
+    fn retries_get_more_patient_and_stay_bounded() {
+        assert_eq!(attempt_patience(1).as_secs(), 8);
+        assert!(attempt_patience(2) > attempt_patience(1));
+        assert_eq!(attempt_patience(1000).as_secs(), 60);
+    }
+}

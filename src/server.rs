@@ -50,6 +50,12 @@ pub struct RunningServer {
     /// Inert when embeddings are disabled (the loop doesn't exist) and on
     /// desktop (nothing flips it).
     pub background_paused: Arc<std::sync::atomic::AtomicBool>,
+    /// Counts `/api/` requests that carried the loopback token — proof that
+    /// the SPA's own code is running, which no WebView URL getter gives (a
+    /// WebView reports a *pending* load as its URL). An embedding host uses
+    /// it to tell a finished hand-off from one that was replaced. Stays 0
+    /// when no `loopback_token` is configured.
+    pub api_requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Restore a persisted assistant identity from the OS keyring into `session`.
@@ -165,14 +171,22 @@ fn fetch_reason_for_path(path: &str) -> Option<&'static str> {
         .map(|(_, reason)| *reason)
 }
 
-fn apply_loopback_guard(app: Router, token: String) -> Router {
+fn apply_loopback_guard(
+    app: Router,
+    token: String,
+    api_requests: Arc<std::sync::atomic::AtomicU64>,
+) -> Router {
     use axum::response::IntoResponse;
     let token = Arc::new(token);
     app.layer(axum::middleware::from_fn(
         move |req: axum::extract::Request, next: axum::middleware::Next| {
             let token = token.clone();
+            let api_requests = api_requests.clone();
             async move {
                 if request_has_token(&req, &token) {
+                    if req.uri().path().starts_with("/api/") {
+                        api_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     next.run(req).await
                 } else {
                     (
@@ -1150,10 +1164,11 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
     // Loopback auth: added only when a token is configured, so the desktop
     // flow (no token) is byte-identical.
     // (fetch_reason_for_path lives at module scope below.)
+    let api_requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let app = match loopback_token {
         Some(token) => {
             info!("Loopback token auth enabled for /api");
-            apply_loopback_guard(app, token)
+            apply_loopback_guard(app, token, api_requests.clone())
         }
         None => app,
     };
@@ -1257,6 +1272,7 @@ pub async fn start(opts: ServeOptions) -> anyhow::Result<RunningServer> {
         addr,
         handle,
         background_paused,
+        api_requests,
     })
 }
 
@@ -1318,10 +1334,14 @@ mod tests {
     /// A tiny router standing in for the real app: one /api route, one open
     /// route — enough to exercise the guard without booting an Engine.
     fn guarded_app() -> Router {
+        guarded_app_counting(Default::default())
+    }
+
+    fn guarded_app_counting(seen: Arc<std::sync::atomic::AtomicU64>) -> Router {
         let app = Router::new()
             .route("/api/v1/ping", get(|| async { "pong" }))
             .route("/health", get(|| async { "ok" }));
-        apply_loopback_guard(app, TOKEN.to_string())
+        apply_loopback_guard(app, TOKEN.to_string(), seen)
     }
 
     async fn status_of(req: Request<Body>) -> StatusCode {
@@ -1368,6 +1388,34 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(status_of(req).await, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The count is the mobile host's proof that the SPA is running: only an
+    /// authenticated API call may move it — not the HTML/asset loads (an
+    /// aborted navigation makes those too), not another app on the port.
+    #[tokio::test]
+    async fn only_authenticated_api_requests_are_counted() {
+        let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        for (path, token, expect) in [
+            ("/health", Some(TOKEN), 0),
+            ("/api/v1/ping", None, 0),
+            ("/api/v1/ping", Some("wrong"), 0),
+            ("/api/v1/ping", Some(TOKEN), 1),
+        ] {
+            let mut req = Request::get(path);
+            if let Some(t) = token {
+                req = req.header("x-tendrl-token", t);
+            }
+            let _ = guarded_app_counting(seen.clone())
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::Relaxed),
+                expect,
+                "{path} {token:?}"
+            );
+        }
     }
 
     #[tokio::test]

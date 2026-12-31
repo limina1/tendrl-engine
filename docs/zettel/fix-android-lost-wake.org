@@ -70,6 +70,11 @@ user actually hits. Device verification pending — the tablet was not on
 adb when the fix was written; the release APK is at
 =target/android/tendrl-0.12.2-arm64.apk= (install with =adb install -r=).
 
+* Follow-up (2026-12-30)
+
+The report came back with phones short of memory. That is a different
+race with the same screen: [[file:fix-android-splash-race.org][splash race]].
+
 * Related
 
 - [[file:fix-index.org][Fix index]] · [[file:index.org][Index]]

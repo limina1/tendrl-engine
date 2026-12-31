@@ -1,0 +1,72 @@
+#+TITLE: Fix: Android Splash Race (stuck on loading when memory is short)
+#+TYPE: fix
+#+STATUS: fixed
+#+DATE: 2026-12-30
+#+FIXED: 2026-12-30, fix/android-splash-race
+
+* The issue (reported again 2026-12-30, v0.29.0)
+
+The app stays on "starting tendrl…". It happens when many other apps are
+open, on two phones from two users. The
+[[file:fix-android-lost-wake.org][lost wake]] fix was in that build.
+
+* Mechanism
+
+Memory is the trigger, not the cause: a phone short of memory pages the
+WebView in from flash, so the UI thread is slow and two loads change order.
+
+1. wry /posts/ the splash load to the view (=loadUrlMainThread= →
+   =View.post=). It waits until the view is attached to the window.
+2. A =navigate()= runs as soon as the UI thread reads wry's pipe.
+3. On a slow start our =navigate()= and the =url()= check behind it were
+   both waiting in the pipe and ran before the view was attached.
+4. =url()= answered with the engine address, because a WebView reports a
+   load that was only just requested. The host logged "webview on the
+   engine origin (attempt 1)" and stopped retrying.
+5. The view was attached, the posted splash load ran and replaced the
+   engine page. Nothing was left to retry.
+
+The usual "attempt 2" in healthy logs was the same race, lost harmlessly:
+the first navigate was replaced by the splash, the second one held.
+
+** A second way in, every time
+
+An Activity recreated by the system (font size, display size) gets a new
+WebView from wry, which loads the splash again. The hand-off had already
+finished, so the splash stayed for good.
+
+* Fix
+
+- [X] =hand_off= (=mobile/src-tauri/src/lib.rs=) waits for the splash to
+  have loaded before the first navigate: nothing is queued behind it.
+- [X] Proof of success is an authenticated API request
+  (=RunningServer.api_requests=): the web app's own code is running.
+  Page-load events are no proof, a cancelled load reports "finished" too.
+- [X] The hand-off never retires: a splash that loads later starts it over.
+- [X] Retries wait 8 s, then longer, up to 60 s. A navigate cancels the
+  load in flight, so quick retries can keep a slow phone from finishing.
+- [X] A failed engine start is written on the splash only once the splash
+  exists; before, the message could be dropped.
+
+Not the fix: starting fewer things. The engine is up in about half a
+second even on the slow runs, and the race is about order, not load.
+
+* Verification (2026-12-30, emulator only)
+
+Android 14 emulator, 2 GB, first launch, cold caches, busy CPU. Stuck runs:
+the shipped v0.29.0 APK several times in both kinds of loop, still on the
+splash 24 s after launch; the fix never, in more than 20 launches. Font
+size change: shipped build stuck, fixed build recovers. The rate varies
+between emulators, so the recreate check is the dependable one.
+Not yet run on a phone.
+
+Recipe: =docs/commands.org= → "Cold start under memory pressure".
+
+* Related
+
+- [[file:fix-index.org][Fix index]] · [[file:index.org][Index]]
+- [[file:feat-mobile.org][Mobile & Android]]
+- [[file:fix-android-lost-wake.org][Lost wake]] — the other way to the
+  same screen; that patch stays
+- [[file:fix-android-boot-blocking.org][Boot blocking]] — why there is a
+  splash

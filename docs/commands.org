@@ -1545,22 +1545,41 @@ for i in $(seq 1 6); do
   adb shell monkey -p $P -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
   sleep 12
   echo "run $i old=$old new=$(adb shell pidof -s $P) :: $(adb logcat -d -s tendrl libc RustStdoutStderr \
-    | grep -E -o 'FORTIFY[^(]*|Bound http|engine bound on|webview on the engine origin \(attempt [0-9]+\)|hard exit|panicked' \
+    | grep -E -o 'FORTIFY[^(]*|Bound http|engine bound on|web app is up \(attempt [0-9]+|hard exit|panicked' \
     | sort -u | tr '\n' '|')"
 done
 #+end_src
 
 Read it as: =new= empty → the launch was lost; =FORTIFY= → the old
 process crashed on exit; no =engine bound on= → boot hung before
-=server::start= returned; no =webview on the engine origin= → the
+=server::start= returned; no =web app is up= → the
 splash → engine hand-off never landed (=fix-android-lost-wake.org=:
 the navigate wake swallowed by a coincident lifecycle-pipe event —
 patched in =mobile/vendor/tao=). For the cold-start case the user hits,
 replace the =KEYCODE_BACK= line with =adb shell am force-stop $P= and
 drop the 0.5 s sleep. Healthy: every run has
 =hard exit= (from the previous close), a new pid, =engine bound on=
-and =webview on the engine origin=. For a native crash backtrace add
+and =web app is up=. For a native crash backtrace add
 =DEBUG= to the =-s= tag list.
+
+** Cold start under memory pressure (stuck on "starting tendrl…")
+
+First launches with cold caches and a busy CPU, then one Activity
+recreation; a run counts as stuck by what is on the screen, not by the log.
+Emulator only, it clears the app's data. The Google APIs image runs the
+arm64 APK as is.
+
+#+begin_src bash
+export ANDROID_HOME=~/Android/Sdk ANDROID_AVD_HOME=~/Android/avd-tendrl-test
+$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager emulator "system-images;android-34;google_apis;x86_64"
+echo no | $ANDROID_HOME/cmdline-tools/latest/bin/avdmanager create avd -n tendrl-lowram -k "system-images;android-34;google_apis;x86_64" -d pixel_5
+$ANDROID_HOME/emulator/emulator -avd tendrl-lowram -memory 2048 -cores 4 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -port 5580 &
+adb -s emulator-5580 install -r target/android/tendrl-*-arm64.apk    # one version
+scripts/verify/android-cold-start.sh emulator-5580 4
+#+end_src
+
+Healthy: every run =app=, "splash loaded" before "navigating", "web app is
+up", and "activity recreated: app". v0.29.0 fails the last one every time.
 
 ** Relay hints for a comment's root/parent
 

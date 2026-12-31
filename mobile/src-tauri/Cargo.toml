@@ -41,9 +41,9 @@ tauri = { version = "2", features = [] }
 nostr-engine = { path = "../..", default-features = false, features = ["embed-assets", "embeddings-dynamic"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The boot task sleeps between navigate() retries (the WebView is created
-# asynchronously and a too-early navigate message is dropped).
-tokio = { version = "1", default-features = false, features = ["time"] }
+# The boot task's hand-off: timers for its retries, a watch channel for
+# "the splash has loaded" (see hand_off in src/lib.rs).
+tokio = { version = "1", default-features = false, features = ["time", "sync"] }
 hex = "0.4"
 getrandom = "0.3"
 anyhow = "1"

@@ -95,6 +95,9 @@ stay as provenance. Source evaluation:
   destructors; the crash dump freezes the dying process and swallows
   any relaunch ("app locks on restart") (fixed 2026-09-11 — the
   close-path half only; the boot lock itself was the lost wake below)
+- [X] [[file:fix-android-splash-race.org][Android splash race]] (critical)
+  — on a slow start the splash load replaces the engine page after the
+  retries have stopped; same after a font size change (fixed 2026-12-30)
 - [X] [[file:fix-android-lost-wake.org][Android lost wake]] (critical)
   — tao's Android loop drained proxy messages only on =POLL_WAKE=; the
   splash→engine =navigate()= sent during lifecycle-pipe traffic was
