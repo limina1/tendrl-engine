@@ -4222,9 +4222,10 @@ mod tests {
             engine.ingest_event(event_json).expect("ingest");
         }
 
+        // Not wait_for_notes: that returns as soon as ANY of them are stored.
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            engine.ndb.wait_for_notes(sub, events.len() as u32),
+            engine.ndb.wait_for_all_notes(sub, events.len() as u32),
         )
         .await;
     }
