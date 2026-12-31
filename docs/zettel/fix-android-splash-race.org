@@ -58,7 +58,8 @@ the shipped v0.29.0 APK several times in both kinds of loop, still on the
 splash 24 s after launch; the fix never, in more than 20 launches. Font
 size change: shipped build stuck, fixed build recovers. The rate varies
 between emulators, so the recreate check is the dependable one.
-Not yet run on a phone.
+On a phone: the user ran the test build (=test-android-95d06b2=) and reported
+that it works (2026-12-31). Released in v0.29.1.
 
 Recipe: =docs/commands.org= → "Cold start under memory pressure".
 

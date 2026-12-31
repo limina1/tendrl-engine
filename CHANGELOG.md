@@ -1,3 +1,10 @@
+## v0.29.1 — 2026-12-31
+
+- fix(android): the splash can no longer replace the app on a slow start
+  - The app no longer stays on "starting tendrl…" when the phone is short of memory, or after a font or display size change
+- feat(android): test build that installs next to the release app
+- test(engine): wait for every ingested event, not just the first
+
 ## v0.29.0 — 2026-12-30
 
 - feat(reader): publications of any kind — walk the tree, show videos, ask before leaving
