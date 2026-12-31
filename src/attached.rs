@@ -499,6 +499,8 @@ impl<'a> AttachedEngine<'a> {
             if got.events.is_empty() {
                 break;
             }
+            let ids = got.events.iter().filter_map(|e| e.get("id")?.as_str().map(str::to_string));
+            contents.settle(ids.collect()).await;
         }
         Ok(())
     }

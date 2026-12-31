@@ -1634,7 +1634,7 @@ impl<'a> PublicationEngine<'a> {
             asked.extend(nodes.iter().filter(|n| n.event.is_none()).map(|n| n.child.clone()));
             let filters_ref = &filters;
             let plan_ref = &plan;
-            let got: usize = futures::stream::iter(chosen.iter().cloned())
+            let got: Vec<String> = futures::stream::iter(chosen.iter().cloned())
             .map(|relay_url| async move {
                 // Each relay gets the filters planned for it. A relay the
                 // user *added* in the confirm modal isn't in the plan —
@@ -1642,7 +1642,7 @@ impl<'a> PublicationEngine<'a> {
                 // planned in round one but not now serves none of these kinds.
                 let for_relay = match plan_ref.iter().find(|(r, _)| r == &relay_url) {
                     Some((_, fs)) => fs.as_slice(),
-                    None if first_plan.contains(&relay_url) => return 0,
+                    None if first_plan.contains(&relay_url) => return Vec::new(),
                     None => filters_ref.as_slice(),
                 };
                 op_ref.relay_status(
@@ -1668,7 +1668,10 @@ impl<'a> PublicationEngine<'a> {
                                 event_count: events.len(),
                             },
                         );
-                        events.len()
+                        events
+                            .iter()
+                            .filter_map(|e| e.get("id")?.as_str().map(str::to_string))
+                            .collect()
                     }
                     Err(e) => {
                         op_ref.relay_status(
@@ -1676,17 +1679,19 @@ impl<'a> PublicationEngine<'a> {
                             crate::network::Phase::Read,
                             crate::network::RelayStatusValue::Error { msg: e.to_string() },
                         );
-                        0
+                        Vec::new()
                     }
                 }
             })
             .buffer_unordered(8)
-            .fold(0usize, |acc, n| async move { acc + n })
-            .await;
-            total_fetched += got;
-            if got == 0 {
+            .collect::<Vec<Vec<String>>>()
+            .await
+            .concat();
+            total_fetched += got.len();
+            if got.is_empty() {
                 break;
             }
+            contents.settle(got).await;
             nodes = contents.walk(&root, max_depth + 1).await;
             nodes.retain(|n| n.event.is_none() && !asked.contains(&n.child));
             if nodes.is_empty() {

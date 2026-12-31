@@ -315,6 +315,28 @@ impl<'a> ContentsEngine<'a> {
         self.local(id_filters(ids)).await.into_iter().map(|e| (str_of(&e, "id").to_string(), e)).collect()
     }
 
+    /// Wait until just-fetched events can be read back. nostrdb stores on its
+    /// own threads, so a walk right after a fetch can miss what the fetch
+    /// brought and take the tree for complete. Gives up once nothing new has
+    /// landed for a while: the store refuses some events.
+    pub async fn settle(&self, mut ids: Vec<String>) {
+        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+        const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+        let mut progress = std::time::Instant::now();
+        while !ids.is_empty() {
+            let stored = self.by_ids(&ids).await;
+            if !stored.is_empty() {
+                ids.retain(|id| !stored.contains_key(id));
+                progress = std::time::Instant::now();
+            } else if progress.elapsed() >= QUIET {
+                break;
+            }
+            if !ids.is_empty() {
+                tokio::time::sleep(STEP).await;
+            }
+        }
+    }
+
     /// Everything below `root`, from the local store, in reading order. The
     /// root itself is not a node. A node listed twice counts once.
     pub async fn walk(&self, root: &Value, max_depth: usize) -> Vec<Node> {
@@ -471,5 +493,31 @@ mod tests {
         assert_eq!(b.iter().map(|b| (b.kind, b.total, b.missing)).collect::<Vec<_>>(), vec![
             (Some(34235), 2, 1), (Some(30023), 1, 0), (None, 1, 1)
         ]);
+    }
+
+    #[tokio::test]
+    async fn a_walk_after_settle_sees_what_was_just_ingested() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::with_config(dir.path(), &[], 1000).unwrap();
+        let contents = ContentsEngine::new(&engine);
+        let ev = |d: &str, tags: Vec<Vec<&str>>| -> Value {
+            let tags = [vec![vec!["d", d]], tags].concat();
+            serde_json::from_str(&crate::engine::build_test_event(30040, "", tags, 1_700_000_000)).unwrap()
+        };
+        let pk = str_of(&ev("x", vec![]), "pubkey").to_string();
+        let at = |n: usize| format!("30040:{pk}:l{n}");
+        let root = ev("root", vec![vec!["a", &at(1)]]);
+        // One index per round, read straight after its ingest, as backfill does.
+        for n in 1..=10usize {
+            let e = ev(&format!("l{n}"), vec![vec!["a", &at(n + 1)]]);
+            engine.ingest_event(&e.to_string()).unwrap();
+            contents.settle(vec![str_of(&e, "id").to_string()]).await;
+            let nodes = contents.walk(&root, 20).await;
+            assert_eq!(nodes.iter().filter(|x| x.event.is_some()).count(), n);
+        }
+        // An event the store never takes does not hang the fetch.
+        let t = std::time::Instant::now();
+        contents.settle(vec![id('f')]).await;
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
 }
