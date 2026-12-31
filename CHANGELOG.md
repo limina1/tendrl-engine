@@ -1,3 +1,11 @@
+## v0.29.0 — 2026-12-30
+
+- feat(reader): publications of any kind — walk the tree, show videos, ask before leaving
+  - The event menu lists every kind a publication contains ("in this publication"), including what is not fetched yet
+  - Videos (NIP-71), pictures and polls show in place in the reader; other kinds get a card. Nothing loads from a video host before play
+  - "Fetch from relays" follows a publication to its last level under one confirm
+  - Web links ask before leaving the app; `[label](nostr:…)` and wiki `[topic][]` links open inside tendrl
+
 ## v0.28.1 — 2026-12-29
 
 - feat(feed): list only authors with a profile by default
