@@ -24,6 +24,11 @@ val keystoreProperties = Properties().apply {
     }
 }
 
+// scripts/build-android.sh --test: a separate app (own id, name, data) that
+// installs next to the release. Only the applicationId changes; the namespace,
+// and so every Kotlin class name the Rust side registers, stays the same.
+val testBuild = System.getenv("TENDRL_ANDROID_TEST") == "1"
+
 android {
     compileSdk = 36
     namespace = "io.github.limina1.tendrl"
@@ -34,6 +39,11 @@ android {
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        manifestPlaceholders["appLabel"] = if (testBuild) "tendrl test" else "@string/app_name"
+        if (testBuild) {
+            applicationIdSuffix = ".test"
+            versionNameSuffix = "-test." + (System.getenv("TENDRL_ANDROID_REV") ?: "local")
+        }
     }
     signingConfigs {
         if (keystoreProperties.containsKey("storeFile")) {

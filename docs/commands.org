@@ -1581,6 +1581,20 @@ scripts/verify/android-cold-start.sh emulator-5580 4
 Healthy: every run =app=, "splash loaded" before "navigating", "web app is
 up", and "activity recreated: app". v0.29.0 fails the last one every time.
 
+** Test build next to the release app ("tendrl test")
+
+Own app id (=io.github.limina1.tendrl.test=), port (41348) and data, signed
+with the release key; the release app is untouched. Android will not show the
+release app's data in it: it is a fresh install.
+
+#+begin_src bash
+scripts/build-android.sh --test      # → target/android/tendrl-<version>-test.<commit>-arm64.apk
+TENDRL_APP_ID=io.github.limina1.tendrl.test scripts/verify/android-cold-start.sh emulator-5580 3
+#+end_src
+
+To hand it out through GitHub: a *pre-release*, never a normal one — zapstore
+and "latest" read the newest full release.
+
 ** Relay hints for a comment's root/parent
 
 Scratch engine on =:3132= with a relay set that holds NEITHER event

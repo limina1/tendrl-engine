@@ -12,7 +12,7 @@
 set -euo pipefail
 SERIAL="${1:?usage: android-cold-start.sh emulator-NNNN [runs] [busy loops]}"
 [[ "$SERIAL" == emulator-* ]] || { echo "refusing $SERIAL: this clears app data, emulators only" >&2; exit 1; }
-RUNS="${2:-4}"; HOGS="${3:-12}"; P=io.github.limina1.tendrl
+RUNS="${2:-4}"; HOGS="${3:-12}"; P="${TENDRL_APP_ID:-io.github.limina1.tendrl}"
 A=("${ADB:-$HOME/Android/Sdk/platform-tools/adb}" -s "$SERIAL")
 OUT=$(mktemp -d); stuck=0
 "${A[@]}" root >/dev/null; sleep 1; "${A[@]}" wait-for-device
@@ -23,7 +23,7 @@ for i in $(seq 1 "$RUNS"); do
   "${A[@]}" shell am force-stop $P; "${A[@]}" shell pm clear $P >/dev/null
   sleep 2   # pm clear kills the old task late; launching inside that window loses the launch
   "${A[@]}" logcat -c
-  "${A[@]}" shell "sync; echo 3 > /proc/sys/vm/drop_caches; for h in \$(seq 1 $HOGS); do timeout 6 sh -c 'while :; do :; done' & done; am start -n $P/.MainActivity >/dev/null 2>&1; sleep 16" >/dev/null 2>&1
+  "${A[@]}" shell "sync; echo 3 > /proc/sys/vm/drop_caches; for h in \$(seq 1 $HOGS); do timeout 6 sh -c 'while :; do :; done' & done; am start -n $P/io.github.limina1.tendrl.MainActivity >/dev/null 2>&1; sleep 16" >/dev/null 2>&1
   s=$(shot "run-$i"); pid=$("${A[@]}" shell pidof -s $P || true)
   [[ $s == app && -n $pid ]] || { stuck=$((stuck + 1)); s=STUCK; }
   echo "run $i: $s pid=$pid :: $(log)"

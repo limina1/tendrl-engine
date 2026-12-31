@@ -20,6 +20,8 @@
 #
 # Usage:
 #   scripts/build-android.sh                 # signed release APK (arm64) → target/android/
+#   scripts/build-android.sh --test          # "tendrl test": own app id, port and data,
+#                                            # installs NEXT TO the release app
 #   scripts/build-android.sh --init-signing  # one-time: keystore + keystore.properties
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -64,6 +66,20 @@ if [[ "${1:-}" == "--init-signing" ]]; then
   exit 0
 fi
 
+# Exported only for --test: lib.rs asks whether the variable exists at all.
+unset TENDRL_ANDROID_TEST TENDRL_ANDROID_REV
+suffix=""
+case "${1:-}" in
+  "") ;;
+  --test)
+    export TENDRL_ANDROID_TEST=1
+    TENDRL_ANDROID_REV="$(git rev-parse --short HEAD)"
+    git diff --quiet HEAD || TENDRL_ANDROID_REV+="-dirty"
+    export TENDRL_ANDROID_REV
+    suffix="-test.${TENDRL_ANDROID_REV}" ;;
+  *) echo "ERROR: unknown option $1" >&2; exit 1 ;;
+esac
+
 [[ -f "$PROPS" ]] || { echo "ERROR: ${PROPS} missing — run  scripts/build-android.sh --init-signing  first" >&2; exit 1; }
 command -v pnpm >/dev/null || { echo "ERROR: pnpm not found (needed to build the SPA)" >&2; exit 1; }
 [[ -x "$HOME/.cargo/bin/cargo" ]] || { echo "ERROR: user-space rustup not found at ~/.cargo/bin (see docs/commands.org 'Android build')" >&2; exit 1; }
@@ -102,12 +118,17 @@ fi
 echo "==> Verifying signature…"
 "$ANDROID_HOME"/build-tools/35.0.0/apksigner verify --print-certs "$APK" | head -3
 
-OUT="target/android/tendrl-${version}-arm64.apk"
+OUT="target/android/tendrl-${version}${suffix}-arm64.apk"
 mkdir -p target/android
 cp "$APK" "$OUT"
 
 echo ""
 echo "Done."
 echo "  Signed APK : ${OUT}  ($(ls -lh "$OUT" | awk '{print $5}'))"
-echo "  To ship it : scripts/publish-release.sh attaches it to the GitHub release"
-echo "               automatically when it matches the release version."
+if [[ -n "$suffix" ]]; then
+  echo "  Test build : installs as \"tendrl test\" beside the release app; never attach"
+  echo "               it to a normal release (zapstore reads the latest one)."
+else
+  echo "  To ship it : scripts/publish-release.sh attaches it to the GitHub release"
+  echo "               automatically when it matches the release version."
+fi

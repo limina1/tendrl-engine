@@ -36,7 +36,15 @@ mod nip55;
 /// launch, silently wiping that state (the NIP-55 boot re-attach never found
 /// its persisted pubkey). Uncommon high port to dodge other apps; on bind
 /// failure we fall back to ephemeral — state loss beats not launching.
-const PREFERRED_PORT: u16 = 41347;
+///
+/// The test build (`scripts/build-android.sh --test`) has its own port: with a
+/// shared one, whichever app starts second lands on an ephemeral port and
+/// comes up signed out.
+const PREFERRED_PORT: u16 = if option_env!("TENDRL_ANDROID_TEST").is_some() {
+    41348
+} else {
+    41347
+};
 
 fn engine_config(
     data_root: &std::path::Path,
